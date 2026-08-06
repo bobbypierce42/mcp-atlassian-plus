@@ -66,6 +66,7 @@ from .sla import (
     TimeInStatusMetric,
     WorkingHoursConfig,
 )
+from .status_administration import JiraStatusDefinition, JiraStatusSearchPage
 from .workflow import JiraTransition
 from .workflow_admin import (
     JiraWorkflowCapabilities,
@@ -108,6 +109,8 @@ __all__ = [
     "JiraSprint",
     "JiraProjectAdministration",
     "JiraProjectFeatures",
+    "JiraStatusDefinition",
+    "JiraStatusSearchPage",
     "JiraIssue",
     "JiraSearchResult",
     "JiraServiceDesk",

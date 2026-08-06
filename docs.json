@@ -3,7 +3,7 @@
   "theme": "mint",
   "name": "MCP Atlassian",
   "metadata": {
-    "og:description": "MCP server for Atlassian Jira and Confluence — 137 registered tools; Jira administration writes are explicitly gated"
+    "og:description": "MCP server for Atlassian Jira and Confluence — 140 registered tools; Jira administration writes are explicitly gated"
   },
   "seo": {
     "indexHiddenPages": false

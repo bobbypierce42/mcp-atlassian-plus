@@ -36,6 +36,53 @@ Retrieve one complete Jira Cloud workflow graph and related statuses.
 
 ---
 
+### List Jira Statuses
+
+List Jira Cloud status definitions, preserving their exact IDs and scope.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `project_id` | `string` | No | Optional Jira project ID to scope the status search. |
+| `include_global_statuses` | `boolean` | No | Include statuses available globally. |
+| `search_string` | `string` | No | Optional case-insensitive status name search. |
+| `status_category` | `string` | No | Optional Jira status category filter. |
+| `start_at` | `integer` | No | Starting index for pagination. |
+| `max_results` | `integer` | No | Maximum statuses to return per page. |
+
+---
+
+### Get Jira Status
+
+Retrieve one Jira Cloud status definition by ID or name.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `status_id_or_name` | `string` | Yes | Exact Jira status ID or status name. |
+
+---
+
+### Map Jira Statuses
+
+Map exact Jira status IDs to the workflows and projects that use them.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `status_ids` | `string` | No | Optional comma-separated or JSON-array status IDs. When omitted, inventory all matching statuses. |
+| `project_id` | `string` | No | Optional Jira project ID to scope status inventory. |
+| `include_global_statuses` | `boolean` | No | Include statuses available globally. |
+| `search_string` | `string` | No | Optional case-insensitive status name search. |
+| `status_category` | `string` | No | Optional Jira status category filter. |
+| `max_results` | `integer` | No | Maximum statuses or usages per API page. |
+| `include_project_usages` | `boolean` | No | Include project IDs that use each status. |
+
+---
+
 ### Get Workflow Capabilities
 
 Retrieve Jira's supported workflow rule capabilities.

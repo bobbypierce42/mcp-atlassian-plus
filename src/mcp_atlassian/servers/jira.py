@@ -1546,6 +1546,123 @@ async def get_workflow(
 
 @jira_mcp.tool(
     tags={"jira", "read", "toolset:jira_workflows"},
+    annotations={"title": "List Jira Statuses", "readOnlyHint": True},
+)
+async def list_statuses(
+    ctx: Context,
+    project_id: Annotated[
+        str | None,
+        Field(description="Optional Jira project ID to scope the status search."),
+    ] = None,
+    include_global_statuses: Annotated[
+        bool,
+        Field(description="Include statuses available globally."),
+    ] = True,
+    search_string: Annotated[
+        str | None,
+        Field(description="Optional case-insensitive status name search."),
+    ] = None,
+    status_category: Annotated[
+        str | None,
+        Field(description="Optional Jira status category filter."),
+    ] = None,
+    start_at: Annotated[
+        int,
+        Field(description="Starting index for pagination.", ge=0),
+    ] = 0,
+    max_results: Annotated[
+        int,
+        Field(description="Maximum statuses to return per page.", ge=1, le=200),
+    ] = 50,
+) -> str:
+    """List Jira Cloud status definitions, preserving their exact IDs and scope."""
+    jira = await get_jira_fetcher(ctx)
+    statuses = await run_jira_fetcher_call(
+        jira.list_statuses,
+        project_id=project_id,
+        include_global_statuses=include_global_statuses,
+        search_string=search_string,
+        status_category=status_category,
+        start_at=start_at,
+        max_results=max_results,
+    )
+    return json.dumps(statuses, indent=2, ensure_ascii=False)
+
+
+@jira_mcp.tool(
+    tags={"jira", "read", "toolset:jira_workflows"},
+    annotations={"title": "Get Jira Status", "readOnlyHint": True},
+)
+async def get_status(
+    ctx: Context,
+    status_id_or_name: Annotated[
+        str,
+        Field(description="Exact Jira status ID or status name."),
+    ],
+) -> str:
+    """Retrieve one Jira Cloud status definition by ID or name."""
+    jira = await get_jira_fetcher(ctx)
+    status = await run_jira_fetcher_call(jira.get_status, status_id_or_name)
+    return json.dumps(status, indent=2, ensure_ascii=False)
+
+
+@jira_mcp.tool(
+    tags={"jira", "read", "toolset:jira_workflows"},
+    annotations={"title": "Map Jira Statuses", "readOnlyHint": True},
+)
+async def map_statuses(
+    ctx: Context,
+    status_ids: Annotated[
+        str | None,
+        Field(
+            description=(
+                "Optional comma-separated or JSON-array status IDs. "
+                "When omitted, inventory all matching statuses."
+            )
+        ),
+    ] = None,
+    project_id: Annotated[
+        str | None,
+        Field(description="Optional Jira project ID to scope status inventory."),
+    ] = None,
+    include_global_statuses: Annotated[
+        bool,
+        Field(description="Include statuses available globally."),
+    ] = True,
+    search_string: Annotated[
+        str | None,
+        Field(description="Optional case-insensitive status name search."),
+    ] = None,
+    status_category: Annotated[
+        str | None,
+        Field(description="Optional Jira status category filter."),
+    ] = None,
+    max_results: Annotated[
+        int,
+        Field(description="Maximum statuses or usages per API page.", ge=1, le=200),
+    ] = 50,
+    include_project_usages: Annotated[
+        bool,
+        Field(description="Include project IDs that use each status."),
+    ] = True,
+) -> str:
+    """Map exact Jira status IDs to the workflows and projects that use them."""
+    jira = await get_jira_fetcher(ctx)
+    status_map = await run_jira_fetcher_call(
+        jira.map_statuses,
+        status_ids=_parse_admin_id_list(status_ids, "status_ids"),
+        project_id=project_id,
+        include_global_statuses=include_global_statuses,
+        search_string=search_string,
+        status_category=status_category,
+        max_results=max_results,
+        include_project_usages=include_project_usages,
+    )
+    return json.dumps(status_map, indent=2, ensure_ascii=False)
+
+
+@jira_mcp.tool(
+    tags={"jira", "read", "toolset:jira_workflows"},
     annotations={"title": "Get Workflow Capabilities", "readOnlyHint": True},
 )
 async def get_workflow_capabilities(

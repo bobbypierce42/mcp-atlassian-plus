@@ -275,7 +275,16 @@ class TestToolsetTagCompleteness:
 
     def test_jira_tool_count(self, jira_tools):
         """Verify expected number of Jira tools."""
-        assert len(jira_tools) == 102, f"Expected 102 Jira tools, got {len(jira_tools)}"
+        assert len(jira_tools) == 105, f"Expected 105 Jira tools, got {len(jira_tools)}"
+
+    def test_status_inventory_tools_are_workflow_reads(self, jira_tools):
+        """Status inventory tools stay in the read-only workflow toolset."""
+        for name in ("list_statuses", "get_status", "map_statuses"):
+            tool = jira_tools[name]
+            assert "jira" in tool.tags
+            assert "read" in tool.tags
+            assert "toolset:jira_workflows" in tool.tags
+            assert tool.annotations.readOnlyHint is True
 
     def test_confluence_tool_count(self, confluence_tools):
         """Verify expected number of Confluence tools."""

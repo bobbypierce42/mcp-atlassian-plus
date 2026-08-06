@@ -59,6 +59,15 @@ exclusively an issue-level transition operation.
 - Workflow schemes and project associations remain a separate configuration
   domain. Scheme changes can cause asynchronous status migrations and are not
   treated as issue transitions.
+- Status inventory and usage mapping remain read-only and separate from issue
+  transitions. `GET /rest/api/3/statuses/search` with
+  `includeGlobalStatuses=true` provides the paginated global catalog;
+  `GET /rest/api/3/status/{idOrName}` and `GET /rest/api/3/statuses` provide
+  singular and bulk lookup; and the official `workflowUsages` and
+  `projectUsages` resources map each status ID to the workflows and projects
+  that use it. Status IDs are preserved as strings because Jira commonly
+  returns numeric strings and does not guarantee UUID format. Workflow IDs and
+  project IDs are independent identifier domains.
 - Board configuration, columns/status mappings, WIP, estimation, ranking
   metadata, quick filters, board features, and custom board properties use the
   Jira Software Cloud Agile API. Native column/WIP/estimation/ranking/

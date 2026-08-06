@@ -31,6 +31,7 @@ from .queues import QueuesMixin
 from .sla import SLAMixin
 from .search import SearchMixin
 from .sprints import SprintsMixin
+from .status_administration import StatusAdministrationMixin
 from .transitions import TransitionsMixin
 from .users import UsersMixin
 from .watchers import WatchersMixin
@@ -66,6 +67,7 @@ class JiraFetcher(
     DevelopmentMixin,
     ProjectAnalysisMixin,
     WorkflowAdministrationMixin,
+    StatusAdministrationMixin,
     WorkflowSchemeAdministrationMixin,
 ):
     """
