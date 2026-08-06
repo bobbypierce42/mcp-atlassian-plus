@@ -10,6 +10,7 @@ from atlassian.jira import Jira
 
 from .attachments import AttachmentsMixin
 from .boards import BoardsMixin
+from .board_settings import BoardSettingsMixin
 from .client import JiraClient
 from .comments import CommentsMixin
 from .config import JiraConfig
@@ -24,6 +25,7 @@ from .issues import IssuesMixin
 from .links import LinksMixin
 from .metrics import MetricsMixin
 from .project_analysis import ProjectAnalysisMixin
+from .project_administration import ProjectAdministrationMixin
 from .projects import ProjectsMixin
 from .queues import QueuesMixin
 from .sla import SLAMixin
@@ -33,9 +35,13 @@ from .transitions import TransitionsMixin
 from .users import UsersMixin
 from .watchers import WatchersMixin
 from .worklog import WorklogMixin
+from .workflow_administration import WorkflowAdministrationMixin
+from .workflow_schemes import WorkflowSchemeAdministrationMixin
 
 
 class JiraFetcher(
+    ProjectAdministrationMixin,
+    BoardSettingsMixin,
     ProjectsMixin,
     FieldsMixin,
     FieldOptionsMixin,
@@ -59,6 +65,8 @@ class JiraFetcher(
     SLAMixin,
     DevelopmentMixin,
     ProjectAnalysisMixin,
+    WorkflowAdministrationMixin,
+    WorkflowSchemeAdministrationMixin,
 ):
     """
     The main Jira client class providing access to all Jira operations.

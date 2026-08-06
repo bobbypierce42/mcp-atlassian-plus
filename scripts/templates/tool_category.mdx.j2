@@ -9,7 +9,7 @@ description: "{{ category.description }}"
 {{ tool.description }}
 {% if tool.is_write %}
 
-<Note>This is a **write** tool. Disabled when `READ_ONLY_MODE=true`.</Note>
+<Note>This is a **write** tool. Disabled when `READ_ONLY_MODE=true`.{% if tool.is_admin_write %} Also requires `JIRA_ADMIN_WRITE_ENABLED=true`.{% endif %}</Note>
 {% endif %}
 
 **Parameters:**

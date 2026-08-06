@@ -1,0 +1,391 @@
+"""Tests for Jira workflow-definition API operations."""
+
+from unittest.mock import MagicMock, call
+
+import pytest
+from requests.exceptions import HTTPError
+
+from mcp_atlassian.jira import JiraConfig
+from mcp_atlassian.jira.workflow_administration import WorkflowAdministrationMixin
+
+
+@pytest.fixture
+def workflow_mixin() -> WorkflowAdministrationMixin:
+    """Create a workflow mixin with a mocked Jira transport."""
+    config = MagicMock(spec=JiraConfig)
+    config.url = "https://test.atlassian.net"
+    config.username = "test@example.com"
+    config.api_token = "test-token"
+    config.auth_type = "pat"
+    config.is_cloud = True
+    mixin = WorkflowAdministrationMixin(config=config)
+    mixin.jira = MagicMock()
+    mixin.jira.resource_url.side_effect = lambda resource, api_version: (
+        f"https://test.atlassian.net/rest/api/{api_version}/{resource}"
+    )
+    return mixin
+
+
+def _workflow_read_response() -> dict:
+    """Return the official bulk workflow read envelope."""
+    return {
+        "statuses": [
+            {
+                "description": "",
+                "id": "10000",
+                "name": "To Do",
+                "scope": {"type": "GLOBAL"},
+                "statusCategory": "TODO",
+                "statusReference": "10000",
+            }
+        ],
+        "workflows": [
+            {
+                "description": "Delivery workflow",
+                "id": "workflow-1",
+                "isEditable": True,
+                "name": "Delivery",
+                "scope": {"type": "GLOBAL"},
+                "startPointLayout": {"x": 0, "y": 0},
+                "statuses": [
+                    {
+                        "deprecated": False,
+                        "layout": {"x": 0, "y": 0},
+                        "properties": {},
+                        "statusReference": "10000",
+                    }
+                ],
+                "transitions": [
+                    {
+                        "actions": [],
+                        "conditions": {"operation": "ALL", "conditions": []},
+                        "description": "Start work",
+                        "id": "10",
+                        "links": [],
+                        "name": "Start",
+                        "properties": {},
+                        "toStatusReference": "10000",
+                        "triggers": [],
+                        "type": "DIRECTED",
+                        "validators": [],
+                    }
+                ],
+                "version": {"id": "version-1", "versionNumber": 4},
+            }
+        ],
+    }
+
+
+def _workflow_update_payload() -> dict:
+    """Return a complete official workflow update payload."""
+    response = _workflow_read_response()
+    return {
+        "statuses": response["statuses"],
+        "workflows": response["workflows"],
+    }
+
+
+def test_list_workflows_follows_next_page_token(
+    workflow_mixin: WorkflowAdministrationMixin,
+) -> None:
+    """Workflow search should combine Cloud pages without dropping values."""
+    workflow_mixin.jira.get.side_effect = [
+        {
+            "values": [{"id": "workflow-1"}],
+            "statuses": [{"id": "10000", "name": "To Do"}],
+            "nextPage": "https://test.atlassian.net/rest/api/3/workflows/search?startAt=1&maxResults=2",
+        },
+        {
+            "values": [{"id": "workflow-2"}],
+            "statuses": [{"id": "10000", "name": "To Do"}],
+            "isLast": True,
+        },
+    ]
+
+    result = workflow_mixin.list_workflows(max_results=2)
+
+    assert result["values"] == [{"id": "workflow-1"}, {"id": "workflow-2"}]
+    assert result["statuses"] == [{"id": "10000", "name": "To Do"}]
+    assert result["isLast"] is True
+    assert workflow_mixin.jira.get.call_args_list == [
+        call(
+            "https://test.atlassian.net/rest/api/3/workflows/search",
+            params={"startAt": 0, "maxResults": 2},
+        ),
+        call(
+            "https://test.atlassian.net/rest/api/3/workflows/search",
+            params={"startAt": "1", "maxResults": "2"},
+        ),
+    ]
+
+
+def test_get_workflow_uses_bulk_get_by_id(
+    workflow_mixin: WorkflowAdministrationMixin,
+) -> None:
+    """A workflow retrieval must use the official bulk workflow endpoint."""
+    response = _workflow_read_response()
+    workflow_mixin.jira.post.return_value = response
+
+    result = workflow_mixin.get_workflow(workflow_id="workflow-1")
+
+    assert result == response["workflows"][0]
+    workflow_mixin.jira.post.assert_called_once_with(
+        "https://test.atlassian.net/rest/api/3/workflows",
+        data={"workflowIds": ["workflow-1"]},
+        params=None,
+    )
+
+
+def test_read_workflow_snapshot_preserves_related_statuses(
+    workflow_mixin: WorkflowAdministrationMixin,
+) -> None:
+    """Bulk reads must preserve the official top-level status envelope."""
+    response = _workflow_read_response()
+    workflow_mixin.jira.post.return_value = response
+
+    result = workflow_mixin.get_workflow_snapshot(workflow_id="workflow-1")
+
+    assert result == {
+        "workflow": response["workflows"][0],
+        "statuses": response["statuses"],
+    }
+
+
+def test_list_workflows_maps_name_filter_to_current_search_query(
+    workflow_mixin: WorkflowAdministrationMixin,
+) -> None:
+    """The current plural search endpoint does not accept workflowName."""
+    workflow_mixin.jira.get.return_value = {"values": [], "isLast": True}
+
+    workflow_mixin.list_workflows(workflow_name="Delivery")
+
+    workflow_mixin.jira.get.assert_called_once_with(
+        "https://test.atlassian.net/rest/api/3/workflows/search",
+        params={"startAt": 0, "maxResults": 50, "queryString": "Delivery"},
+    )
+
+
+def test_capabilities_send_supported_scope_parameters(
+    workflow_mixin: WorkflowAdministrationMixin,
+) -> None:
+    """Capabilities support workflow, project, and issue-type scoping."""
+    workflow_mixin.jira.get.return_value = {"systemRules": []}
+
+    result = workflow_mixin.get_workflow_capabilities(
+        project_id="10000", issue_type_id="10001"
+    )
+
+    assert result == {"systemRules": []}
+    workflow_mixin.jira.get.assert_called_once_with(
+        "https://test.atlassian.net/rest/api/3/workflows/capabilities",
+        params={
+            "projectId": "10000",
+            "issueTypeId": "10001",
+        },
+    )
+
+
+def test_capabilities_reject_mixed_scope_parameters(
+    workflow_mixin: WorkflowAdministrationMixin,
+) -> None:
+    """Jira accepts either workflow scope or project/issue-type scope."""
+    with pytest.raises(ValueError, match="not both"):
+        workflow_mixin.get_workflow_capabilities(
+            workflow_id="workflow-1", project_id="10000", issue_type_id="10001"
+        )
+    workflow_mixin.jira.get.assert_not_called()
+
+
+def test_capabilities_require_project_issue_type_pair(
+    workflow_mixin: WorkflowAdministrationMixin,
+) -> None:
+    """Project-scoped capability requests must include an issue type."""
+    with pytest.raises(ValueError, match="together"):
+        workflow_mixin.get_workflow_capabilities(project_id="10000")
+    workflow_mixin.jira.get.assert_not_called()
+
+
+def test_preview_workflow_uses_project_preview_payload(
+    workflow_mixin: WorkflowAdministrationMixin,
+) -> None:
+    """Preview requests use the read-only preview contract, not update fields."""
+    payload = {
+        "projectId": "10000",
+        "workflowIds": ["workflow-1"],
+        "issueTypeIds": [],
+    }
+    workflow_mixin.jira.post.return_value = {"workflows": []}
+
+    result = workflow_mixin.preview_workflow(payload)
+
+    assert result == {"workflows": []}
+    workflow_mixin.jira.post.assert_called_once_with(
+        "https://test.atlassian.net/rest/api/3/workflows/preview",
+        data=payload,
+        params=None,
+    )
+
+
+def test_preview_workflow_rejects_missing_project_before_network(
+    workflow_mixin: WorkflowAdministrationMixin,
+) -> None:
+    """Incomplete preview requests fail closed without an HTTP call."""
+    with pytest.raises(ValueError, match="projectId"):
+        workflow_mixin.preview_workflow({"workflowIds": ["workflow-1"]})
+
+    workflow_mixin.jira.post.assert_not_called()
+
+
+def test_validate_workflow_update_sends_validation_envelope(
+    workflow_mixin: WorkflowAdministrationMixin,
+) -> None:
+    """Validation must use Jira's official non-mutating update endpoint."""
+    candidate = _workflow_update_payload()
+    workflow_mixin.jira.post.return_value = {"valid": True, "errors": []}
+
+    result = workflow_mixin.validate_workflow_update(candidate)
+
+    assert result == {"valid": True, "errors": []}
+    workflow_mixin.jira.post.assert_called_once_with(
+        "https://test.atlassian.net/rest/api/3/workflows/update/validation",
+        data={
+            "payload": candidate,
+            "validationOptions": {"levels": ["ERROR", "WARNING"]},
+        },
+        params=None,
+    )
+
+
+def test_apply_workflow_update_uses_official_bulk_update_endpoint(
+    workflow_mixin: WorkflowAdministrationMixin,
+) -> None:
+    """Apply must send the candidate to the official workflow update endpoint."""
+    candidate = _workflow_update_payload()
+    workflow_mixin.jira.post.return_value = {"updated": True}
+
+    result = workflow_mixin.apply_workflow_update(candidate)
+
+    assert result == {"updated": True}
+    workflow_mixin.jira.post.assert_called_once_with(
+        "https://test.atlassian.net/rest/api/3/workflows/update",
+        data=candidate,
+        params=None,
+        advanced_mode=True,
+    )
+
+
+@pytest.mark.parametrize("status_code", [403, 409])
+def test_apply_workflow_update_preserves_permission_and_stale_conflicts(
+    workflow_mixin: WorkflowAdministrationMixin, status_code: int
+) -> None:
+    """Permission and version conflicts must reach the caller unchanged."""
+    candidate = _workflow_update_payload()
+    error = HTTPError(f"HTTP {status_code}")
+    error.response = MagicMock(status_code=status_code)
+    workflow_mixin.jira.post.side_effect = error
+
+    with pytest.raises(HTTPError) as excinfo:
+        workflow_mixin.apply_workflow_update(candidate)
+
+    assert excinfo.value is error
+
+
+def test_update_validation_rejects_incomplete_workflow_without_network(
+    workflow_mixin: WorkflowAdministrationMixin,
+) -> None:
+    """Incomplete workflow graphs must fail closed before Jira validation."""
+    with pytest.raises(ValueError, match="version|transitions"):
+        workflow_mixin.validate_workflow_update(
+            {"statuses": [], "workflows": [{"id": "workflow-1"}]}
+        )
+
+    workflow_mixin.jira.post.assert_not_called()
+
+
+def test_update_validation_accepts_condition_groups_and_rule_keys(
+    workflow_mixin: WorkflowAdministrationMixin,
+) -> None:
+    """Official nested conditions and rule configurations are valid."""
+    payload = _workflow_update_payload()
+    transition = payload["workflows"][0]["transitions"][0]
+    transition["conditions"] = {
+        "operation": "ANY",
+        "conditions": [
+            {
+                "ruleKey": "system:check-field-value",
+                "parameters": {"fieldId": "summary"},
+            }
+        ],
+        "conditionGroups": [
+            {
+                "operation": "ALL",
+                "conditions": [],
+                "conditionGroups": [],
+            }
+        ],
+    }
+    transition["validators"] = [
+        {"ruleKey": "system:check-permission-validator", "parameters": {}}
+    ]
+    transition["actions"] = [
+        {"ruleKey": "system:update-field", "parameters": {"field": "summary"}}
+    ]
+    transition["triggers"] = [
+        {"ruleKey": "system:trigger-webhook", "parameters": {"webhookId": "1"}}
+    ]
+    workflow_mixin.jira.post.return_value = {"errors": []}
+
+    result = workflow_mixin.validate_workflow_update(payload)
+
+    assert result == {"errors": []}
+
+
+def test_update_validation_rejects_legacy_rule_shape(
+    workflow_mixin: WorkflowAdministrationMixin,
+) -> None:
+    """Legacy type-only rules must not be sent to the official update API."""
+    payload = _workflow_update_payload()
+    payload["workflows"][0]["transitions"][0]["validators"] = [
+        {"type": "FieldRequiredValidator"}
+    ]
+
+    with pytest.raises(ValueError, match="ruleKey"):
+        workflow_mixin.validate_workflow_update(payload)
+
+    workflow_mixin.jira.post.assert_not_called()
+
+
+def test_update_validation_rejects_unknown_status_category(
+    workflow_mixin: WorkflowAdministrationMixin,
+) -> None:
+    """Status categories must use Jira's documented enum values."""
+    payload = _workflow_update_payload()
+    payload["statuses"][0]["statusCategory"] = "BACKLOG"
+
+    with pytest.raises(ValueError, match="statusCategory"):
+        workflow_mixin.validate_workflow_update(payload)
+
+    workflow_mixin.jira.post.assert_not_called()
+
+
+def test_update_validation_rejects_malformed_transition_links(
+    workflow_mixin: WorkflowAdministrationMixin,
+) -> None:
+    """Transition layout links must remain typed JSON objects."""
+    payload = _workflow_update_payload()
+    payload["workflows"][0]["transitions"][0]["links"] = [{"fromPort": "left"}]
+
+    with pytest.raises(ValueError, match="fromPort"):
+        workflow_mixin.validate_workflow_update(payload)
+
+    workflow_mixin.jira.post.assert_not_called()
+
+
+def test_workflow_admin_operations_fail_on_data_center(
+    workflow_mixin: WorkflowAdministrationMixin,
+) -> None:
+    """Cloud workflow administration must not silently use DC endpoints."""
+    workflow_mixin.config.is_cloud = False
+
+    with pytest.raises(ValueError, match="Jira Cloud"):
+        workflow_mixin.get_workflow_capabilities()

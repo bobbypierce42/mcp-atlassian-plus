@@ -1,0 +1,113 @@
+---
+title: "Jira Project Administration"
+description: "Inspect project setup, features, and typed properties"
+---
+
+### Get Project Administration
+
+Inspect a complete Jira Cloud project configuration snapshot.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `project_id_or_key` | `string` | Yes | Jira project ID or key. |
+| `expand` | `string` | No | Optional comma-separated project expansions. |
+
+---
+
+### Get Project Features
+
+Inspect Jira Software project feature states.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `project_id_or_key` | `string` | Yes | Jira project ID or key. |
+
+---
+
+### Get Project Statuses
+
+Inspect status/workflow mappings exposed for a project.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `project_id_or_key` | `string` | Yes | Jira project ID or key. |
+
+---
+
+### Get Project Property Keys
+
+List custom property keys stored on a project.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `project_id_or_key` | `string` | Yes | Jira project ID or key. |
+
+---
+
+### Get Project Property
+
+Read one custom project property.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `project_id_or_key` | `string` | Yes | Jira project ID or key. |
+| `property_key` | `string` | Yes | Custom project property key. |
+
+---
+
+### Set Project Feature State
+
+Set a supported project feature with no-op detection and verification.
+
+<Note>This is a **write** tool. Disabled when `READ_ONLY_MODE=true`.</Note>
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `project_id_or_key` | `string` | Yes | Jira project ID or key. |
+| `feature_key` | `string` | Yes | Official project feature key. |
+| `state` | `string` | Yes | ENABLED or DISABLED. |
+
+---
+
+### Set Project Property
+
+Set a custom project property with no-op detection and verification.
+
+<Note>This is a **write** tool. Disabled when `READ_ONLY_MODE=true`.</Note>
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `project_id_or_key` | `string` | Yes | Jira project ID or key. |
+| `property_key` | `string` | Yes | Custom project property key. |
+| `value` | `string` | Yes | Property value as a JSON value string. |
+
+---
+
+### Delete Project Property
+
+Delete a custom project property and verify that it is gone.
+
+<Note>This is a **write** tool. Disabled when `READ_ONLY_MODE=true`.</Note>
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `project_id_or_key` | `string` | Yes | Jira project ID or key. |
+| `property_key` | `string` | Yes | Custom project property key. |
+
+---

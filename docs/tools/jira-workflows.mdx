@@ -1,0 +1,118 @@
+---
+title: "Jira Workflow Administration"
+description: "Inspect, normalize, diff, validate, and explicitly apply workflow definitions"
+---
+
+### List Workflow Definitions
+
+List Jira Cloud workflow definitions without changing any configuration.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `workflow_name` | `string` | No | Optional workflow name filter. |
+| `query_string` | `string` | No | Optional case-insensitive workflow name query. |
+| `project_id` | `string` | No | Optional Jira project ID filter. |
+| `is_active` | `boolean` | No | Optional active/inactive workflow filter. |
+| `scope` | `string` | No | Optional workflow scope filter. |
+| `order_by` | `string` | No | Optional Jira workflow ordering expression. |
+| `expand` | `string` | No | Optional comma-separated workflow expansions. |
+| `start_at` | `integer` | No | Starting index for pagination. |
+| `max_results` | `integer` | No | Maximum workflows to return. |
+
+---
+
+### Get Workflow Definition
+
+Retrieve one complete Jira Cloud workflow graph and related statuses.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `workflow_id` | `string` | No | Workflow entity ID; provide this or workflow_name. |
+| `workflow_name` | `string` | No | Workflow name; provide this or workflow_id. |
+
+---
+
+### Get Workflow Capabilities
+
+Retrieve Jira's supported workflow rule capabilities.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `workflow_id` | `string` | No | Optional workflow entity ID to scope capabilities. |
+| `project_id` | `string` | No | Optional Jira project ID to scope capabilities. |
+| `issue_type_id` | `string` | No | Optional issue type ID to scope capabilities. |
+
+---
+
+### Preview Workflow
+
+Preview a project's workflows without applying a workflow change.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `preview_payload` | `string` | Yes | Official workflow preview request as a JSON object string. |
+
+---
+
+### Export Workflow Definition
+
+Export a complete normalized workflow/status snapshot with a stable hash.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `workflow_id` | `string` | No | Workflow entity ID; provide this or workflow_name. |
+| `workflow_name` | `string` | No | Workflow name; provide this or workflow_id. |
+
+---
+
+### Diff Workflow Definition
+
+Produce a deterministic diff without validating or applying a change.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `workflow_id` | `string` | Yes | Workflow entity ID. |
+| `candidate_workflow` | `string` | Yes | Complete candidate workflow graph as a JSON object string. |
+
+---
+
+### Validate Workflow Update
+
+Validate a workflow update with Jira without applying it.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `update_payload` | `string` | Yes | Complete official workflow update payload as a JSON object string. |
+| `validation_levels` | `string` | No | Comma-separated validation levels; defaults to ERROR,WARNING. |
+
+---
+
+### Apply Workflow Update
+
+Validate, apply, reread, and verify one workflow update.
+
+<Note>This is a **write** tool. Disabled when `READ_ONLY_MODE=true`.</Note>
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `workflow_id` | `string` | Yes | Exactly one workflow entity ID. |
+| `update_payload` | `string` | Yes | Complete official workflow update payload as a JSON object string. |
+| `validation_levels` | `string` | No | Comma-separated validation levels; defaults to ERROR,WARNING. |
+
+---

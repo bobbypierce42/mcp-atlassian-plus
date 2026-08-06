@@ -206,6 +206,7 @@ JIRA_PROJECT_KEY_PATTERN=^[A-Z0-9][A-Z0-9_]*$
 | `PORT` | Port for HTTP transports (default: `8000`) |
 | `HOST` | Host for HTTP transports (default: `0.0.0.0`) |
 | `READ_ONLY_MODE` | Disable write operations (`true`/`false`) |
+| `JIRA_ADMIN_WRITE_ENABLED` | Permit explicitly tagged Jira administration writes only when `READ_ONLY_MODE=false` (`true`/`false`, default: `false`) |
 | `MCP_VERBOSE` | Enable verbose logging (`true`/`false`) |
 | `MCP_VERY_VERBOSE` | Enable debug logging (`true`/`false`) |
 | `MCP_LOGGING_STDOUT` | Log to stdout instead of stderr (`true`/`false`) |
@@ -334,6 +335,10 @@ TOOLSETS=default,legacy
 
 # All toolsets (same as current default when TOOLSETS is unset)
 TOOLSETS=all
+
+# Jira administration is opt-in and remains read-only until both gates are enabled.
+TOOLSETS=jira_workflows,jira_workflow_schemes,jira_board_settings,jira_project_admin
+JIRA_ADMIN_WRITE_ENABLED=false
 ```
 
 Command-line alternative:
@@ -363,3 +368,6 @@ enabled (fail-closed behavior to prevent accidental exposure).
 </Note>
 
 See [Toolset Groups](/docs/tools-reference#toolset-groups) for the full list of available toolsets.
+
+See the [Jira Administration guide](/docs/guides/jira-administration) for the
+inspect, diff, validate, apply, and reread/verify workflow.

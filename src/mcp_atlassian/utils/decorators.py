@@ -126,11 +126,11 @@ def check_write_access(func: F) -> F:
     @handle_tool_errors
     @wraps(func)
     async def wrapper(ctx: Context, *args: Any, **kwargs: Any) -> Any:
-        lifespan_ctx_dict = ctx.request_context.lifespan_context
+        lifespan_context = ctx.request_context.lifespan_context
         app_lifespan_ctx = (
-            lifespan_ctx_dict.get("app_lifespan_context")
-            if isinstance(lifespan_ctx_dict, dict)
-            else None
+            lifespan_context.get("app_lifespan_context")
+            if isinstance(lifespan_context, dict)
+            else lifespan_context
         )  # type: ignore
 
         if app_lifespan_ctx is not None and app_lifespan_ctx.read_only:
@@ -139,6 +139,43 @@ def check_write_access(func: F) -> F:
             )  # e.g., "create_issue" -> "create issue"
             logger.warning(f"Attempted to call tool '{tool_name}' in read-only mode.")
             message = f"Cannot {action_description} in read-only mode."
+            raise ValueError(message)
+
+        return await func(ctx, *args, **kwargs)
+
+    return wrapper  # type: ignore
+
+
+def check_admin_write_access(func: F) -> F:
+    """Require the explicit Jira administration-write authorization gate.
+
+    This is intentionally separate from ``READ_ONLY_MODE``. Ordinary Jira
+    writes may be enabled while workflow and scheme configuration writes remain
+    disabled until ``JIRA_ADMIN_WRITE_ENABLED=true`` is set.
+    """
+    tool_name = func.__name__
+
+    @handle_tool_errors
+    @wraps(func)
+    async def wrapper(ctx: Context, *args: Any, **kwargs: Any) -> Any:
+        lifespan_context = ctx.request_context.lifespan_context
+        app_lifespan_ctx = (
+            lifespan_context.get("app_lifespan_context")
+            if isinstance(lifespan_context, dict)
+            else lifespan_context
+        )  # type: ignore
+
+        if not getattr(app_lifespan_ctx, "admin_write_enabled", False):
+            logger.warning(
+                "Attempted to call administrative write tool '%s' without "
+                "explicit administration-write access.",
+                tool_name,
+            )
+            message = (
+                f"Cannot {tool_name.replace('_', ' ')}: "
+                "Jira administration write access is disabled. "
+                "Set JIRA_ADMIN_WRITE_ENABLED=true to enable it."
+            )
             raise ValueError(message)
 
         return await func(ctx, *args, **kwargs)

@@ -98,6 +98,26 @@ export CONFLUENCE_API_TOKEN=your-api-token
 export CONFLUENCE_TEST_SPACE_KEY=TEST
 ```
 
+### Jira Administration Testing
+
+Workflow-definition administration is separately gated and Cloud-only. The
+default integration collection never authenticates for these tests. Use a
+disposable project/workflow and opt in twice:
+
+```bash
+JIRA_ADMIN_LIVE_TESTS=true \
+JIRA_ADMIN_TEST_PROJECT_ID=<disposable-project-id> \
+JIRA_ADMIN_TEST_WORKFLOW_ID=<disposable-workflow-id> \
+uv run pytest tests/integration/test_jira_workflow_admin.py \
+  --integration --use-real-data --use-real-admin-data
+```
+
+Required environment variables are `JIRA_URL`, `JIRA_USERNAME`, and
+`JIRA_API_TOKEN`, plus the three administration variables above. The default
+test only reads and validates. Set `JIRA_ADMIN_APPLY_LIVE_TESTS=true` only when
+the fixture is disposable and a description round-trip may be applied and
+restored. Credentials are never printed.
+
 ### Test Markers
 - `@pytest.mark.integration` - All integration tests
 - `@pytest.mark.anyio` - Async tests supporting multiple backends

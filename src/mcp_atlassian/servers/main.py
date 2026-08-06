@@ -140,6 +140,7 @@ async def main_lifespan(app: FastMCP[MainAppContext]) -> AsyncIterator[dict[str,
     logger.info("Main Atlassian MCP server lifespan starting...")
     services = get_available_services()
     read_only = is_read_only_mode()
+    admin_write_enabled = is_env_truthy("JIRA_ADMIN_WRITE_ENABLED", "false")
     enabled_tools = get_enabled_tools()
     enabled_toolsets = get_enabled_toolsets()
 
@@ -180,10 +181,15 @@ async def main_lifespan(app: FastMCP[MainAppContext]) -> AsyncIterator[dict[str,
         full_jira_config=loaded_jira_config,
         full_confluence_config=loaded_confluence_config,
         read_only=read_only,
+        admin_write_enabled=admin_write_enabled,
         enabled_tools=enabled_tools,
         enabled_toolsets=enabled_toolsets,
     )
     logger.info(f"Read-only mode: {'ENABLED' if read_only else 'DISABLED'}")
+    logger.info(
+        "Jira administration writes: "
+        f"{'ENABLED' if admin_write_enabled else 'DISABLED'}"
+    )
     logger.info(f"Enabled tools filter: {enabled_tools or 'All tools enabled'}")
     logger.info(f"Enabled toolsets filter: {sorted(enabled_toolsets)}")
 
@@ -236,14 +242,20 @@ class AtlassianMCP(ErrorPreservingFastMCP[MainAppContext]):
         if req_context is None or req_context.lifespan_context is None:
             return None
 
-        lifespan_ctx_dict = req_context.lifespan_context
-        app_lifespan_state: MainAppContext | None = (
-            lifespan_ctx_dict.get("app_lifespan_context")
-            if isinstance(lifespan_ctx_dict, dict)
-            else None
-        )
+        lifespan_context = req_context.lifespan_context
+        if isinstance(lifespan_context, dict):
+            app_lifespan_state = lifespan_context.get("app_lifespan_context")
+        elif hasattr(lifespan_context, "read_only"):
+            app_lifespan_state = lifespan_context
+        else:
+            app_lifespan_state = None
         read_only = (
             getattr(app_lifespan_state, "read_only", False)
+            if app_lifespan_state
+            else False
+        )
+        admin_write_enabled = (
+            getattr(app_lifespan_state, "admin_write_enabled", False)
             if app_lifespan_state
             else False
         )
@@ -267,6 +279,7 @@ class AtlassianMCP(ErrorPreservingFastMCP[MainAppContext]):
 
         return {
             "read_only": read_only,
+            "admin_write_enabled": admin_write_enabled,
             "enabled_tools_filter": enabled_tools_filter,
             "enabled_toolsets_filter": enabled_toolsets_filter,
             "app_lifespan_state": app_lifespan_state,
@@ -291,6 +304,8 @@ class AtlassianMCP(ErrorPreservingFastMCP[MainAppContext]):
         if not should_include_tool(registered_name, ctx["enabled_tools_filter"]):
             return False
         if ctx["read_only"] and "write" in tool_tags:
+            return False
+        if "jira_admin_write" in tool_tags and not ctx["admin_write_enabled"]:
             return False
         return True
 

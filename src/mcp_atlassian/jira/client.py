@@ -371,8 +371,8 @@ class JiraClient:
     def _post_api3(
         self,
         resource: str,
-        data: dict[str, Any],
-        params: dict[str, str] | None = None,
+        data: Any,
+        params: dict[str, Any] | None = None,
     ) -> Any:
         """POST to Jira REST API v3 (required for ADF payloads on Cloud).
 
@@ -383,10 +383,93 @@ class JiraClient:
         url = self.jira.resource_url(resource, api_version="3")
         return self.jira.post(url, data=data, params=params)
 
-    def _put_api3(self, resource: str, data: dict[str, Any]) -> Any:
+    def _post_api3_with_metadata(
+        self,
+        resource: str,
+        data: Any,
+        params: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """POST to Jira v3 while retaining status and redirect metadata.
+
+        Jira administration endpoints use both bodyless success responses and
+        asynchronous ``303 See Other`` responses. The library's normal POST
+        helper reduces those cases to ``None`` or a decoded JSON body, so the
+        administration layer needs the raw response to retain ``Location`` and
+        status information.
+        """
+        url = self.jira.resource_url(resource, api_version="3")
+        response = self.jira.post(
+            url,
+            data=data,
+            params=params,
+            advanced_mode=True,
+        )
+        if isinstance(response, dict):
+            return response
+        if response is None:
+            return {"status_code": 200}
+
+        response.raise_for_status()
+        payload: Any = {}
+        if getattr(response, "content", b""):
+            try:
+                payload = response.json()
+            except ValueError:
+                payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        result = dict(payload)
+
+        location = response.headers.get("Location")
+        for redirect in getattr(response, "history", []):
+            redirect_location = redirect.headers.get("Location")
+            if redirect_location:
+                location = redirect_location
+        if location:
+            result.setdefault("location", location)
+        result.setdefault("status_code", response.status_code)
+        return result
+
+    def _get_api3(
+        self,
+        resource: str,
+        params: dict[str, Any] | None = None,
+    ) -> Any:
+        """GET a Jira REST API v3 resource with explicit URL construction."""
+        url = self.jira.resource_url(resource, api_version="3")
+        return self.jira.get(url, params=params)
+
+    def _put_api3(self, resource: str, data: Any) -> Any:
         """PUT to Jira REST API v3 (required for ADF payloads on Cloud)."""
         url = self.jira.resource_url(resource, api_version="3")
         return self.jira.put(url, data=data)
+
+    def _delete_api3(self, resource: str) -> Any:
+        """DELETE a Jira REST API v3 resource."""
+        url = self.jira.resource_url(resource, api_version="3")
+        return self.jira.delete(url)
+
+    def _agile_url(self, resource: str) -> str:
+        """Build a Jira Software Cloud Agile REST URL."""
+        return self.jira.resource_url(
+            resource, api_root="rest/agile", api_version="1.0"
+        )
+
+    def _get_agile(
+        self,
+        resource: str,
+        params: dict[str, Any] | None = None,
+    ) -> Any:
+        """GET a Jira Software Cloud Agile REST resource."""
+        return self.jira.get(self._agile_url(resource), params=params)
+
+    def _put_agile(self, resource: str, data: Any) -> Any:
+        """PUT a Jira Software Cloud Agile REST resource."""
+        return self.jira.put(self._agile_url(resource), data=data)
+
+    def _delete_agile(self, resource: str) -> Any:
+        """DELETE a Jira Software Cloud Agile REST resource."""
+        return self.jira.delete(self._agile_url(resource))
 
     def get_paged(
         self,
