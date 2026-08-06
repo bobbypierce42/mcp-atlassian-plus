@@ -18,10 +18,10 @@ read-only, and tool-filtering paths.
 ## Current handoff status (2026-08-05)
 
 Implementation, unit/mocked-HTTP coverage, credential-gated integration coverage,
-documentation generation, linting, typing, and the full local test suite are
-complete. The default integration collection skips because no live credentials
-or disposable Jira fixture were provided. A local commit is intentionally
-pending an explicit request; nothing has been pushed or published.
+documentation generation, linting, typing, full local test coverage, and review
+hardening are complete. The default integration collection skips because no
+live credentials or disposable Jira fixture were provided. The changes are
+committed locally; nothing has been pushed or published.
 
 **Tech Stack:** Python 3.10+, `atlassian-python-api`, Pydantic v2, FastMCP, pytest, uv, Ruff, mypy.
 

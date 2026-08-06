@@ -303,7 +303,9 @@ class AtlassianMCP(ErrorPreservingFastMCP[MainAppContext]):
             return False
         if not should_include_tool(registered_name, ctx["enabled_tools_filter"]):
             return False
-        if ctx["read_only"] and "write" in tool_tags:
+        if ctx["read_only"] and (
+            "write" in tool_tags or "jira_admin_write" in tool_tags
+        ):
             return False
         if "jira_admin_write" in tool_tags and not ctx["admin_write_enabled"]:
             return False

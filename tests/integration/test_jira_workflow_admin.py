@@ -88,14 +88,16 @@ class TestJiraWorkflowAdministrationLive:
             return
 
         jira_client.apply_workflow_update(payload)
-        reread = jira_client.get_workflow(workflow_id=workflow_id)
-        assert reread.get("description") == candidate["description"]
-
-        restore = copy.deepcopy(original)
-        restore["version"] = reread["version"]
-        restore_payload: dict[str, Any] = {"statuses": [], "workflows": [restore]}
-        restore_validation = jira_client.validate_workflow_update(restore_payload)
-        assert not restore_validation.get("errors"), restore_validation
-        jira_client.apply_workflow_update(restore_payload)
+        try:
+            reread = jira_client.get_workflow(workflow_id=workflow_id)
+            assert reread.get("description") == candidate["description"]
+        finally:
+            reread = jira_client.get_workflow(workflow_id=workflow_id)
+            restore = copy.deepcopy(original)
+            restore["version"] = reread["version"]
+            restore_payload: dict[str, Any] = {"statuses": [], "workflows": [restore]}
+            restore_validation = jira_client.validate_workflow_update(restore_payload)
+            assert not restore_validation.get("errors"), restore_validation
+            jira_client.apply_workflow_update(restore_payload)
         restored = jira_client.get_workflow(workflow_id=workflow_id)
         assert restored.get("description") == original.get("description")

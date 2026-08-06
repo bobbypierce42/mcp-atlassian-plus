@@ -75,6 +75,10 @@ class BoardSettingsMixin(JiraClient):
             raise ValueError(
                 "start_at must be non-negative and max_results must be positive"
             )
+        if full and (start_at != 0 or max_results != 50):
+            raise ValueError(
+                "board/project/full does not support start_at or max_results"
+            )
         resource = (
             f"board/{board_id}/project/full" if full else f"board/{board_id}/project"
         )
@@ -144,9 +148,10 @@ class BoardSettingsMixin(JiraClient):
         self._require_board_property_key(property_key)
         if value is None:
             raise ValueError("Board property values must not be null")
-        serialized_value = json.dumps(
-            value, ensure_ascii=False, separators=(",", ":")
-        ).encode("utf-8")
+        try:
+            serialized_value = json.dumps(value).encode("utf-8")
+        except TypeError as exc:
+            raise ValueError("Board property values must be JSON serializable") from exc
         if len(serialized_value) > 32768:
             raise ValueError("Board property values must not exceed 32768 bytes")
         return self._put_agile(

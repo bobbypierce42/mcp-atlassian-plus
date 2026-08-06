@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any, NoReturn
 from urllib.parse import parse_qs, urlparse
 
@@ -61,6 +62,7 @@ class WorkflowAdministrationMixin(JiraClient):
 
         values: list[dict[str, Any]] = []
         statuses: list[dict[str, Any]] = []
+        seen_statuses: set[str] = set()
         seen_tokens: set[str] = set()
         response: dict[str, Any] | None = None
         while True:
@@ -85,23 +87,41 @@ class WorkflowAdministrationMixin(JiraClient):
                     "Jira workflow search response statuses must be an array of objects"
                 )
             for status in page_statuses:
-                if status not in statuses:
+                status_id = status.get("id")
+                if status_id is None:
+                    status_id = status.get("statusReference")
+                status_key = (
+                    f"id:{status_id}"
+                    if status_id is not None
+                    else json.dumps(status, sort_keys=True, ensure_ascii=False)
+                )
+                if status_key not in seen_statuses:
+                    seen_statuses.add(status_key)
                     statuses.append(status)
             next_page = page.get("nextPage")
+            if len(values) >= max_results:
+                values = values[:max_results]
+                response["isLast"] = True
+                response.pop("nextPage", None)
+                break
             if not isinstance(next_page, str) or not next_page:
                 break
             if next_page in seen_tokens:
                 raise ValueError("Jira workflow search returned a repeated next page")
             seen_tokens.add(next_page)
             parsed_query = parse_qs(urlparse(next_page).query)
-            params = {key: values[-1] for key, values in parsed_query.items() if values}
+            params = {
+                key: query_values[-1]
+                for key, query_values in parsed_query.items()
+                if query_values
+            }
 
         if response is None:
             raise ValueError("Jira workflow search returned no pages")
         response["values"] = values
         response["statuses"] = statuses
-        response["isLast"] = True
-        response.pop("nextPage", None)
+        if "nextPage" not in response:
+            response["isLast"] = True
         return response
 
     def get_workflows(
@@ -327,7 +347,7 @@ def _validate_workflow_update(workflow: Any, index: int) -> None:
         if not isinstance(status, dict):
             _raise_value_error(f"{status_path} must be a JSON object")
         _require_nonempty_string(status, "statusReference", status_path)
-        if not isinstance(status.get("properties"), dict):
+        if "properties" in status and not isinstance(status["properties"], dict):
             _raise_value_error(f"{status_path}/properties must be a JSON object")
         if "layout" in status and status["layout"] is not None:
             _require_object(status["layout"], f"{status_path}/layout")
@@ -375,6 +395,8 @@ def _validate_transition_update(transition: Any, path: str) -> None:
     if "properties" in transition and not isinstance(transition["properties"], dict):
         _raise_value_error(f"{path}/properties must be a JSON object")
     for collection in ("actions", "validators", "triggers"):
+        if collection not in transition:
+            continue
         rules = transition.get(collection)
         if not isinstance(rules, list):
             _raise_value_error(f"{path}/{collection} must be a JSON array")

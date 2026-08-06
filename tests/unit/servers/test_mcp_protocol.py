@@ -1279,6 +1279,51 @@ class TestMCPProtocolIntegration:
 
         assert [tool.name for tool in tools] == ["jira_export_workflow"]
 
+    async def test_admin_write_tag_is_hidden_in_read_only_mode(
+        self, atlassian_mcp_server, mock_jira_config, mock_confluence_config
+    ):
+        """The admin-write tag is independently subject to read-only mode."""
+        app_context = MainAppContext(
+            full_jira_config=mock_jira_config,
+            full_confluence_config=mock_confluence_config,
+            read_only=True,
+            admin_write_enabled=True,
+            enabled_toolsets={"jira_workflows"},
+        )
+        request_context = MagicMock()
+        request_context.lifespan_context = {"app_lifespan_context": app_context}
+        atlassian_mcp_server._mcp_server = MagicMock()
+        atlassian_mcp_server._mcp_server.request_context = request_context
+
+        async def mock_list_tools():
+            tools = []
+            for tool_name, tags in (
+                (
+                    "jira_admin_only",
+                    {"jira", "jira_admin_write", "toolset:jira_workflows"},
+                ),
+                (
+                    "jira_export_workflow",
+                    {"jira", "read", "toolset:jira_workflows"},
+                ),
+            ):
+                tool = MagicMock(spec=FastMCPTool)
+                tool.name = tool_name
+                tool.tags = tags
+                tool.to_mcp_tool.return_value = MCPTool(
+                    name=tool_name,
+                    description=tool_name,
+                    inputSchema={"type": "object", "properties": {}},
+                )
+                tools.append(tool)
+            return tools
+
+        atlassian_mcp_server.list_tools = mock_list_tools
+
+        tools = await atlassian_mcp_server._list_tools_mcp()
+
+        assert [tool.name for tool in tools] == ["jira_export_workflow"]
+
     async def test_tool_filtering_toolsets_default(
         self, atlassian_mcp_server, mock_jira_config, mock_confluence_config
     ):

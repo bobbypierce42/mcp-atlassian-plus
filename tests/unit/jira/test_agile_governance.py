@@ -52,6 +52,24 @@ def test_governance_compares_board_statuses_with_workflow_graph() -> None:
     assert result["unsupported"]
 
 
+def test_governance_falls_back_to_status_id_when_reference_is_null() -> None:
+    """A null status reference must not discard a valid status ID."""
+    configuration = {
+        "columnConfig": {"columns": [{"name": "To Do", "statuses": [{"id": "1"}]}]}
+    }
+    workflow = {
+        "statuses": [{"id": "1", "statusReference": None}],
+        "transitions": [],
+    }
+
+    result = evaluate_board_governance(configuration, workflow)
+
+    assert not any(
+        finding["code"] == "workflow_status_not_mapped"
+        for finding in result["findings"]
+    )
+
+
 def test_healthy_configuration_has_no_error_findings() -> None:
     """A coherent board/workflow pair should pass the read-only checks."""
     configuration = {

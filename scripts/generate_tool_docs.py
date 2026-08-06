@@ -345,6 +345,7 @@ class ToolDoc:
     display_name: str
     description: str
     is_write: bool
+    is_admin_write: bool = False
     parameters: list[ToolParam] = field(default_factory=list)
     override: ToolOverride | None = None
 
@@ -544,6 +545,7 @@ def build_tool_docs(
                 display_name=display_name,
                 description=description,
                 is_write=info["is_write"],
+                is_admin_write=info["is_admin_write"],
                 parameters=params,
                 override=overrides.get(tool_name),
             )

@@ -394,8 +394,13 @@ def _workflow_scheme_id_for_project(
     for association in values:
         if not isinstance(association, dict):
             continue
-        project_ids = association.get("projectIds", [])
-        if project_id not in {str(item) for item in project_ids}:
+        project_ids = association.get("projectIds")
+        known_ids = (
+            {str(item) for item in project_ids}
+            if isinstance(project_ids, list)
+            else set()
+        )
+        if project_id not in known_ids:
             if str(association.get("projectId")) != project_id:
                 continue
         workflow_scheme = association.get("workflowScheme")
@@ -1480,7 +1485,8 @@ async def list_workflows(
 ) -> str:
     """List Jira Cloud workflow definitions without changing any configuration."""
     jira = await get_jira_fetcher(ctx)
-    result = jira.list_workflows(
+    result = await run_jira_fetcher_call(
+        jira.list_workflows,
         workflow_name=workflow_name,
         query_string=query_string,
         project_id=project_id,
@@ -1511,8 +1517,10 @@ async def get_workflow(
 ) -> str:
     """Retrieve one complete Jira Cloud workflow graph and related statuses."""
     jira = await get_jira_fetcher(ctx)
-    snapshot = jira.get_workflow_snapshot(
-        workflow_id=workflow_id, workflow_name=workflow_name
+    snapshot = await run_jira_fetcher_call(
+        jira.get_workflow_snapshot,
+        workflow_id=workflow_id,
+        workflow_name=workflow_name,
     )
     return json.dumps(snapshot, indent=2, ensure_ascii=False)
 
@@ -1538,7 +1546,8 @@ async def get_workflow_capabilities(
 ) -> str:
     """Retrieve Jira's supported workflow rule capabilities."""
     jira = await get_jira_fetcher(ctx)
-    capabilities = jira.get_workflow_capabilities(
+    capabilities = await run_jira_fetcher_call(
+        jira.get_workflow_capabilities,
         workflow_id=workflow_id,
         project_id=project_id,
         issue_type_id=issue_type_id,
@@ -1560,7 +1569,7 @@ async def preview_workflow(
     """Preview a project's workflows without applying a workflow change."""
     jira = await get_jira_fetcher(ctx)
     payload = _parse_admin_json_object(preview_payload, "preview_payload")
-    preview = jira.preview_workflow(payload)
+    preview = await run_jira_fetcher_call(jira.preview_workflow, payload)
     return json.dumps(preview, indent=2, ensure_ascii=False)
 
 
@@ -1581,8 +1590,10 @@ async def export_workflow(
 ) -> str:
     """Export a complete normalized workflow/status snapshot with a stable hash."""
     jira = await get_jira_fetcher(ctx)
-    snapshot = jira.get_workflow_snapshot(
-        workflow_id=workflow_id, workflow_name=workflow_name
+    snapshot = await run_jira_fetcher_call(
+        jira.get_workflow_snapshot,
+        workflow_id=workflow_id,
+        workflow_name=workflow_name,
     )
     normalized = normalize_workflow_payload(snapshot)
     return json.dumps(
@@ -1611,8 +1622,10 @@ async def diff_workflow(
     """Produce a deterministic diff without validating or applying a change."""
     jira = await get_jira_fetcher(ctx)
     candidate = _parse_admin_json_object(candidate_workflow, "candidate_workflow")
-    current_snapshot = jira.get_workflow_snapshot(
-        workflow_id=workflow_id, workflow_name=None
+    current_snapshot = await run_jira_fetcher_call(
+        jira.get_workflow_snapshot,
+        workflow_id=workflow_id,
+        workflow_name=None,
     )
     candidate_snapshot = _workflow_snapshot_candidate(candidate, current_snapshot)
     result = build_change_result(workflow_id, current_snapshot, candidate_snapshot)
@@ -1645,7 +1658,9 @@ async def validate_workflow_update(
         "ERROR",
         "WARNING",
     ]
-    validation = jira.validate_workflow_update(payload, levels)
+    validation = await run_jira_fetcher_call(
+        jira.validate_workflow_update, payload, levels
+    )
     return json.dumps(
         {"write_performed": False, "validation": validation},
         indent=2,
@@ -1694,8 +1709,10 @@ async def apply_workflow_update(
         )
         return json.dumps(result, indent=2, ensure_ascii=False)
 
-    current_snapshot = jira.get_workflow_snapshot(
-        workflow_id=workflow_id, workflow_name=None
+    current_snapshot = await run_jira_fetcher_call(
+        jira.get_workflow_snapshot,
+        workflow_id=workflow_id,
+        workflow_name=None,
     )
     current_workflow = current_snapshot["workflow"]
     current_payload = _workflow_snapshot_update_payload(current_snapshot)
@@ -1721,7 +1738,9 @@ async def apply_workflow_update(
         initial_result["error"] = editability_error
         return json.dumps(initial_result, indent=2, ensure_ascii=False)
 
-    capabilities = jira.get_workflow_capabilities(workflow_id=workflow_id)
+    capabilities = await run_jira_fetcher_call(
+        jira.get_workflow_capabilities, workflow_id=workflow_id
+    )
     unsupported_rule_keys = unsupported_workflow_rule_keys(payload, capabilities)
     if unsupported_rule_keys:
         initial_result["error"] = {
@@ -1738,7 +1757,9 @@ async def apply_workflow_update(
         "ERROR",
         "WARNING",
     ]
-    validation = jira.validate_workflow_update(payload, levels)
+    validation = await run_jira_fetcher_call(
+        jira.validate_workflow_update, payload, levels
+    )
     validation_errors = validation.get("errors")
     malformed_errors = validation_errors is not None and not isinstance(
         validation_errors, list
@@ -1758,13 +1779,15 @@ async def apply_workflow_update(
         }
         return json.dumps(initial_result, indent=2, ensure_ascii=False)
 
-    apply_response = jira.apply_workflow_update(payload)
+    apply_response = await run_jira_fetcher_call(jira.apply_workflow_update, payload)
     task_id = _task_id_from_response(apply_response)
     task_result = None
     if isinstance(task_id, str) and task_id:
-        task_result = jira.wait_for_task(task_id)
-    reread_snapshot = jira.get_workflow_snapshot(
-        workflow_id=workflow_id, workflow_name=None
+        task_result = await run_jira_fetcher_call(jira.wait_for_task, task_id)
+    reread_snapshot = await run_jira_fetcher_call(
+        jira.get_workflow_snapshot,
+        workflow_id=workflow_id,
+        workflow_name=None,
     )
     reread_payload = _workflow_snapshot_update_payload(reread_snapshot)
     verification_expected = _without_workflow_versions(payload)
@@ -1791,13 +1814,15 @@ async def apply_workflow_update(
     return json.dumps(result, indent=2, ensure_ascii=False)
 
 
-def _workflow_scheme_update_preflight(
+async def _workflow_scheme_update_preflight(
     jira: Any,
     candidate: dict[str, Any],
     scheme_id: str,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Read and compare one scheme before any mapping or write operation."""
-    current_schemes = jira.read_workflow_schemes(workflow_scheme_ids=[scheme_id])
+    current_schemes = await run_jira_fetcher_call(
+        jira.read_workflow_schemes, workflow_scheme_ids=[scheme_id]
+    )
     if len(current_schemes) != 1:
         raise ValueError(
             f"Expected one workflow scheme, received {len(current_schemes)}"
@@ -1830,7 +1855,7 @@ def _workflow_scheme_update_preflight(
     return current_read, current, result
 
 
-def _add_workflow_scheme_mapping_preflight(
+async def _add_workflow_scheme_mapping_preflight(
     jira: Any,
     candidate: dict[str, Any],
     result: dict[str, Any],
@@ -1850,7 +1875,9 @@ def _add_workflow_scheme_mapping_preflight(
     }
     if "defaultWorkflowId" in candidate:
         mapping_request["defaultWorkflowId"] = candidate["defaultWorkflowId"]
-    required_mappings = jira.get_required_workflow_scheme_mappings(mapping_request)
+    required_mappings = await run_jira_fetcher_call(
+        jira.get_required_workflow_scheme_mappings, mapping_request
+    )
     result["required_status_mappings"] = required_mappings
     required = any(
         isinstance(required_mappings.get(key), list) and required_mappings.get(key)
@@ -1887,7 +1914,8 @@ async def get_workflow_schemes(
 ) -> str:
     """Inspect workflow schemes without changing project mappings."""
     jira = await get_jira_fetcher(ctx)
-    schemes = jira.read_workflow_schemes(
+    schemes = await run_jira_fetcher_call(
+        jira.read_workflow_schemes,
         project_ids=_parse_admin_id_list(project_ids, "project_ids"),
         workflow_scheme_ids=_parse_admin_id_list(
             workflow_scheme_ids, "workflow_scheme_ids"
@@ -1912,8 +1940,9 @@ async def get_workflow_scheme_project_associations(
 ) -> str:
     """Inspect which workflow schemes are assigned to Jira projects."""
     jira = await get_jira_fetcher(ctx)
-    associations = jira.get_workflow_scheme_project_associations(
-        _parse_admin_id_list(project_ids, "project_ids") or []
+    associations = await run_jira_fetcher_call(
+        jira.get_workflow_scheme_project_associations,
+        _parse_admin_id_list(project_ids, "project_ids") or [],
     )
     return json.dumps(associations, indent=2, ensure_ascii=False)
 
@@ -1939,7 +1968,9 @@ async def get_workflow_scheme_required_mappings(
     """Calculate status mappings Jira requires before a scheme update."""
     jira = await get_jira_fetcher(ctx)
     payload = _parse_admin_json_object(mapping_payload, "mapping_payload")
-    mappings = jira.get_required_workflow_scheme_mappings(payload)
+    mappings = await run_jira_fetcher_call(
+        jira.get_required_workflow_scheme_mappings, payload
+    )
     return json.dumps(mappings, indent=2, ensure_ascii=False)
 
 
@@ -1962,7 +1993,9 @@ async def assign_workflow_scheme_to_project(
     does not attempt to migrate issues or fall back to a different endpoint.
     """
     jira = await get_jira_fetcher(ctx)
-    before = jira.get_workflow_scheme_project_associations([project_id])
+    before = await run_jira_fetcher_call(
+        jira.get_workflow_scheme_project_associations, [project_id]
+    )
     current_scheme_id = _workflow_scheme_id_for_project(before, project_id)
     if current_scheme_id == workflow_scheme_id:
         return json.dumps(
@@ -1977,10 +2010,12 @@ async def assign_workflow_scheme_to_project(
             ensure_ascii=False,
         )
 
-    apply_response = jira.assign_workflow_scheme_to_project(
-        project_id, workflow_scheme_id
+    apply_response = await run_jira_fetcher_call(
+        jira.assign_workflow_scheme_to_project, project_id, workflow_scheme_id
     )
-    after = jira.get_workflow_scheme_project_associations([project_id])
+    after = await run_jira_fetcher_call(
+        jira.get_workflow_scheme_project_associations, [project_id]
+    )
     after_scheme_id = _workflow_scheme_id_for_project(after, project_id)
     return json.dumps(
         {
@@ -2022,8 +2057,8 @@ async def validate_workflow_scheme_update(
     if not scheme_id:
         raise ValueError("update_payload.id is required")
     _require_workflow_version(candidate)
-    _, _, result = _workflow_scheme_update_preflight(jira, candidate, scheme_id)
-    _add_workflow_scheme_mapping_preflight(jira, candidate, result)
+    _, _, result = await _workflow_scheme_update_preflight(jira, candidate, scheme_id)
+    await _add_workflow_scheme_mapping_preflight(jira, candidate, result)
     if "error" not in result:
         result["validation"] = {
             "valid": True,
@@ -2048,7 +2083,7 @@ async def get_workflow_scheme_draft(
 ) -> str:
     """Read a classic workflow scheme draft without publishing it."""
     jira = await get_jira_fetcher(ctx)
-    draft = jira.get_workflow_scheme_draft(scheme_id)
+    draft = await run_jira_fetcher_call(jira.get_workflow_scheme_draft, scheme_id)
     return json.dumps(draft, indent=2, ensure_ascii=False)
 
 
@@ -2084,10 +2119,12 @@ async def update_workflow_scheme(
     if not scheme_id:
         raise ValueError("update_payload.id is required")
     _require_workflow_version(candidate)
-    _, current, result = _workflow_scheme_update_preflight(jira, candidate, scheme_id)
+    _, current, result = await _workflow_scheme_update_preflight(
+        jira, candidate, scheme_id
+    )
     if result.get("error") or not result["diff"]:
         return json.dumps(result, indent=2, ensure_ascii=False)
-    _add_workflow_scheme_mapping_preflight(jira, candidate, result)
+    await _add_workflow_scheme_mapping_preflight(jira, candidate, result)
     if result.get("error"):
         return json.dumps(result, indent=2, ensure_ascii=False)
     if validate_only:
@@ -2103,12 +2140,14 @@ async def update_workflow_scheme(
         }
         return json.dumps(result, indent=2, ensure_ascii=False)
 
-    apply_response = jira.update_workflow_scheme(candidate)
+    apply_response = await run_jira_fetcher_call(jira.update_workflow_scheme, candidate)
     task_id = _task_id_from_response(apply_response)
     task_result = None
     if isinstance(task_id, str) and task_id:
-        task_result = jira.wait_for_task(task_id)
-    reread_schemes = jira.read_workflow_schemes(workflow_scheme_ids=[scheme_id])
+        task_result = await run_jira_fetcher_call(jira.wait_for_task, task_id)
+    reread_schemes = await run_jira_fetcher_call(
+        jira.read_workflow_schemes, workflow_scheme_ids=[scheme_id]
+    )
     if len(reread_schemes) != 1:
         raise ValueError(
             f"Expected one workflow scheme after update, received {len(reread_schemes)}"
@@ -2144,7 +2183,9 @@ async def create_workflow_scheme_draft(
     """Create a separate classic workflow scheme draft."""
     jira = await get_jira_fetcher(ctx)
     try:
-        existing = jira.get_workflow_scheme_draft(scheme_id)
+        existing = await run_jira_fetcher_call(
+            jira.get_workflow_scheme_draft, scheme_id
+        )
     except HTTPError as error:
         if not _is_not_found(error):
             raise
@@ -2161,8 +2202,8 @@ async def create_workflow_scheme_draft(
             indent=2,
             ensure_ascii=False,
         )
-    draft = jira.create_workflow_scheme_draft(scheme_id)
-    reread = jira.get_workflow_scheme_draft(scheme_id)
+    draft = await run_jira_fetcher_call(jira.create_workflow_scheme_draft, scheme_id)
+    reread = await run_jira_fetcher_call(jira.get_workflow_scheme_draft, scheme_id)
     return json.dumps(
         {
             "target": f"workflow-scheme-draft:{scheme_id}",
@@ -2194,14 +2235,16 @@ async def update_workflow_scheme_draft(
     jira = await get_jira_fetcher(ctx)
     payload = _parse_admin_json_object(update_payload, "update_payload")
     validate_workflow_scheme_draft_payload(payload)
-    before = jira.get_workflow_scheme_draft(scheme_id)
+    before = await run_jira_fetcher_call(jira.get_workflow_scheme_draft, scheme_id)
     initial = build_candidate_change_result(
         f"workflow-scheme-draft:{scheme_id}", before, payload
     )
     if not initial["diff"]:
         return json.dumps(initial, indent=2, ensure_ascii=False)
-    updated = jira.update_workflow_scheme_draft(scheme_id, payload)
-    reread = jira.get_workflow_scheme_draft(scheme_id)
+    updated = await run_jira_fetcher_call(
+        jira.update_workflow_scheme_draft, scheme_id, payload
+    )
+    reread = await run_jira_fetcher_call(jira.get_workflow_scheme_draft, scheme_id)
     verification_diff = diff_candidate_payload(reread, payload)
     result = build_candidate_change_result(
         f"workflow-scheme-draft:{scheme_id}",
@@ -2240,9 +2283,12 @@ async def publish_workflow_scheme_draft(
     """Publish or validate a workflow scheme draft explicitly."""
     jira = await get_jira_fetcher(ctx)
     options = _parse_admin_json_object(mapping_options, "mapping_options")
-    before = jira.get_workflow_scheme_draft(scheme_id)
-    published = jira.publish_workflow_scheme_draft(
-        scheme_id, options, validate_only=validate_only
+    before = await run_jira_fetcher_call(jira.get_workflow_scheme_draft, scheme_id)
+    published = await run_jira_fetcher_call(
+        jira.publish_workflow_scheme_draft,
+        scheme_id,
+        options,
+        validate_only=validate_only,
     )
     if validate_only:
         return json.dumps(
@@ -2260,12 +2306,18 @@ async def publish_workflow_scheme_draft(
             ensure_ascii=False,
         )
     task_id = _task_id_from_response(published)
-    task_result = jira.wait_for_task(task_id) if task_id else None
-    reread = jira.read_workflow_schemes(workflow_scheme_ids=[scheme_id])
+    task_result = (
+        await run_jira_fetcher_call(jira.wait_for_task, task_id) if task_id else None
+    )
+    reread = await run_jira_fetcher_call(
+        jira.read_workflow_schemes, workflow_scheme_ids=[scheme_id]
+    )
     active_scheme = reread[0] if len(reread) == 1 else None
     remaining_draft: dict[str, Any] | None = None
     try:
-        remaining_draft = jira.get_workflow_scheme_draft(scheme_id)
+        remaining_draft = await run_jira_fetcher_call(
+            jira.get_workflow_scheme_draft, scheme_id
+        )
     except HTTPError as error:
         if not _is_not_found(error):
             raise
@@ -2314,7 +2366,8 @@ async def list_board_settings(
 ) -> str:
     """List visible Jira Software boards without changing configuration."""
     jira = await get_jira_fetcher(ctx)
-    boards = jira.list_board_settings(
+    boards = await run_jira_fetcher_call(
+        jira.list_board_settings,
         board_name=board_name,
         project_key_or_id=project_key_or_id,
         board_type=board_type,
@@ -2334,7 +2387,8 @@ async def get_board(
 ) -> str:
     """Retrieve one Jira Software board's metadata and location."""
     jira = await get_jira_fetcher(ctx)
-    return json.dumps(jira.get_board(board_id), indent=2, ensure_ascii=False)
+    board = await run_jira_fetcher_call(jira.get_board, board_id)
+    return json.dumps(board, indent=2, ensure_ascii=False)
 
 
 @jira_mcp.tool(
@@ -2348,10 +2402,12 @@ async def get_board_settings(
     """Read a board, native configuration, feature states, and projects."""
     jira = await get_jira_fetcher(ctx)
     result = {
-        "board": jira.get_board(board_id),
-        "configuration": jira.get_board_configuration(board_id),
-        "features": jira.get_board_features(board_id),
-        "projects": jira.get_board_projects(board_id),
+        "board": await run_jira_fetcher_call(jira.get_board, board_id),
+        "configuration": await run_jira_fetcher_call(
+            jira.get_board_configuration, board_id
+        ),
+        "features": await run_jira_fetcher_call(jira.get_board_features, board_id),
+        "projects": await run_jira_fetcher_call(jira.get_board_projects, board_id),
         "unsupported": [
             "Native column, WIP, estimation, ranking, and quick-filter definition writes are not exposed by the official board API."
         ],
@@ -2369,9 +2425,8 @@ async def get_board_configuration(
 ) -> str:
     """Inspect board columns, status mappings, WIP constraints, estimation, and ranking."""
     jira = await get_jira_fetcher(ctx)
-    return json.dumps(
-        jira.get_board_configuration(board_id), indent=2, ensure_ascii=False
-    )
+    configuration = await run_jira_fetcher_call(jira.get_board_configuration, board_id)
+    return json.dumps(configuration, indent=2, ensure_ascii=False)
 
 
 @jira_mcp.tool(
@@ -2384,7 +2439,8 @@ async def get_board_features(
 ) -> str:
     """Inspect the feature states Jira exposes for a board."""
     jira = await get_jira_fetcher(ctx)
-    return json.dumps(jira.get_board_features(board_id), indent=2, ensure_ascii=False)
+    features = await run_jira_fetcher_call(jira.get_board_features, board_id)
+    return json.dumps(features, indent=2, ensure_ascii=False)
 
 
 @jira_mcp.tool(
@@ -2404,8 +2460,12 @@ async def get_board_projects(
 ) -> str:
     """Inspect projects associated with a board."""
     jira = await get_jira_fetcher(ctx)
-    projects = jira.get_board_projects(
-        board_id, full=full, start_at=start_at, max_results=max_results
+    projects = await run_jira_fetcher_call(
+        jira.get_board_projects,
+        board_id,
+        full=full,
+        start_at=start_at,
+        max_results=max_results,
     )
     return json.dumps(projects, indent=2, ensure_ascii=False)
 
@@ -2424,8 +2484,11 @@ async def get_board_quick_filters(
 ) -> str:
     """Inspect board quick filters; their definitions are not writable here."""
     jira = await get_jira_fetcher(ctx)
-    filters = jira.get_board_quick_filters(
-        board_id, start_at=start_at, max_results=max_results
+    filters = await run_jira_fetcher_call(
+        jira.get_board_quick_filters,
+        board_id,
+        start_at=start_at,
+        max_results=max_results,
     )
     return json.dumps(filters, indent=2, ensure_ascii=False)
 
@@ -2440,9 +2503,8 @@ async def get_board_property_keys(
 ) -> str:
     """List custom property keys stored on a board."""
     jira = await get_jira_fetcher(ctx)
-    return json.dumps(
-        jira.get_board_property_keys(board_id), indent=2, ensure_ascii=False
-    )
+    keys = await run_jira_fetcher_call(jira.get_board_property_keys, board_id)
+    return json.dumps(keys, indent=2, ensure_ascii=False)
 
 
 @jira_mcp.tool(
@@ -2456,9 +2518,10 @@ async def get_board_property(
 ) -> str:
     """Read one custom board property."""
     jira = await get_jira_fetcher(ctx)
-    return json.dumps(
-        jira.get_board_property(board_id, property_key), indent=2, ensure_ascii=False
+    property_value = await run_jira_fetcher_call(
+        jira.get_board_property, board_id, property_key
     )
+    return json.dumps(property_value, indent=2, ensure_ascii=False)
 
 
 def _find_feature_entry(
@@ -2500,7 +2563,7 @@ async def toggle_board_feature(
 ) -> str:
     """Toggle a supported board feature with reread verification."""
     jira = await get_jira_fetcher(ctx)
-    before_response = jira.get_board_features(board_id)
+    before_response = await run_jira_fetcher_call(jira.get_board_features, board_id)
     before = _find_feature_entry(before_response, feature, board=True)
     if before is None:
         raise ValueError(
@@ -2523,8 +2586,10 @@ async def toggle_board_feature(
         raise ValueError(
             f"Board feature {feature!r} is toggle-locked by Jira; no write was attempted"
         )
-    apply_response = jira.toggle_board_feature(board_id, feature, enabling=enabling)
-    after_response = jira.get_board_features(board_id)
+    apply_response = await run_jira_fetcher_call(
+        jira.toggle_board_feature, board_id, feature, enabling=enabling
+    )
+    after_response = await run_jira_fetcher_call(jira.get_board_features, board_id)
     after = _find_feature_entry(after_response, feature, board=True)
     verified = (
         after is not None and str(after.get("state", "")).upper() == desired_state
@@ -2564,7 +2629,9 @@ async def set_board_property(
     if len(serialized_candidate) > 32768:
         raise ValueError("value exceeds Jira's 32768-byte board property limit")
     try:
-        current_response = jira.get_board_property(board_id, property_key)
+        current_response = await run_jira_fetcher_call(
+            jira.get_board_property, board_id, property_key
+        )
     except HTTPError as error:
         if not _is_not_found(error):
             raise
@@ -2582,8 +2649,12 @@ async def set_board_property(
             indent=2,
             ensure_ascii=False,
         )
-    apply_response = jira.set_board_property(board_id, property_key, candidate)
-    reread = jira.get_board_property(board_id, property_key)
+    apply_response = await run_jira_fetcher_call(
+        jira.set_board_property, board_id, property_key, candidate
+    )
+    reread = await run_jira_fetcher_call(
+        jira.get_board_property, board_id, property_key
+    )
     actual = reread.get("value")
     return json.dumps(
         {
@@ -2613,7 +2684,9 @@ async def delete_board_property(
     """Delete a custom board property and verify that it is gone."""
     jira = await get_jira_fetcher(ctx)
     try:
-        before = jira.get_board_property(board_id, property_key)
+        before = await run_jira_fetcher_call(
+            jira.get_board_property, board_id, property_key
+        )
     except HTTPError as error:
         if not _is_not_found(error):
             raise
@@ -2626,9 +2699,11 @@ async def delete_board_property(
             indent=2,
             ensure_ascii=False,
         )
-    apply_response = jira.delete_board_property(board_id, property_key)
+    apply_response = await run_jira_fetcher_call(
+        jira.delete_board_property, board_id, property_key
+    )
     try:
-        jira.get_board_property(board_id, property_key)
+        await run_jira_fetcher_call(jira.get_board_property, board_id, property_key)
     except HTTPError as error:
         if not _is_not_found(error):
             raise
@@ -2662,7 +2737,9 @@ async def get_project_administration(
 ) -> str:
     """Inspect a complete Jira Cloud project configuration snapshot."""
     jira = await get_jira_fetcher(ctx)
-    project = jira.get_project_administration(project_id_or_key, expand=expand)
+    project = await run_jira_fetcher_call(
+        jira.get_project_administration, project_id_or_key, expand=expand
+    )
     return json.dumps(project, indent=2, ensure_ascii=False)
 
 
@@ -2676,9 +2753,8 @@ async def get_project_features(
 ) -> str:
     """Inspect Jira Software project feature states."""
     jira = await get_jira_fetcher(ctx)
-    return json.dumps(
-        jira.get_project_features(project_id_or_key), indent=2, ensure_ascii=False
-    )
+    features = await run_jira_fetcher_call(jira.get_project_features, project_id_or_key)
+    return json.dumps(features, indent=2, ensure_ascii=False)
 
 
 @jira_mcp.tool(
@@ -2691,9 +2767,8 @@ async def get_project_statuses(
 ) -> str:
     """Inspect status/workflow mappings exposed for a project."""
     jira = await get_jira_fetcher(ctx)
-    return json.dumps(
-        jira.get_project_statuses(project_id_or_key), indent=2, ensure_ascii=False
-    )
+    statuses = await run_jira_fetcher_call(jira.get_project_statuses, project_id_or_key)
+    return json.dumps(statuses, indent=2, ensure_ascii=False)
 
 
 @jira_mcp.tool(
@@ -2706,11 +2781,10 @@ async def get_project_property_keys(
 ) -> str:
     """List custom property keys stored on a project."""
     jira = await get_jira_fetcher(ctx)
-    return json.dumps(
-        jira.get_project_property_keys(project_id_or_key),
-        indent=2,
-        ensure_ascii=False,
+    keys = await run_jira_fetcher_call(
+        jira.get_project_property_keys, project_id_or_key
     )
+    return json.dumps(keys, indent=2, ensure_ascii=False)
 
 
 @jira_mcp.tool(
@@ -2724,11 +2798,10 @@ async def get_project_property(
 ) -> str:
     """Read one custom project property."""
     jira = await get_jira_fetcher(ctx)
-    return json.dumps(
-        jira.get_project_property(project_id_or_key, property_key),
-        indent=2,
-        ensure_ascii=False,
+    property_value = await run_jira_fetcher_call(
+        jira.get_project_property, project_id_or_key, property_key
     )
+    return json.dumps(property_value, indent=2, ensure_ascii=False)
 
 
 @jira_mcp.tool(
@@ -2746,7 +2819,9 @@ async def set_project_feature_state(
     """Set a supported project feature with no-op detection and verification."""
     jira = await get_jira_fetcher(ctx)
     desired_state = state.upper()
-    before_response = jira.get_project_features(project_id_or_key)
+    before_response = await run_jira_fetcher_call(
+        jira.get_project_features, project_id_or_key
+    )
     before = _find_feature_entry(before_response, feature_key, board=False)
     if before is None:
         raise ValueError(
@@ -2764,10 +2839,15 @@ async def set_project_feature_state(
             indent=2,
             ensure_ascii=False,
         )
-    apply_response = jira.set_project_feature_state(
-        project_id_or_key, feature_key, desired_state
+    apply_response = await run_jira_fetcher_call(
+        jira.set_project_feature_state,
+        project_id_or_key,
+        feature_key,
+        desired_state,
     )
-    after_response = jira.get_project_features(project_id_or_key)
+    after_response = await run_jira_fetcher_call(
+        jira.get_project_features, project_id_or_key
+    )
     after = _find_feature_entry(after_response, feature_key, board=False)
     return json.dumps(
         {
@@ -2803,7 +2883,9 @@ async def set_project_property(
     jira = await get_jira_fetcher(ctx)
     candidate = _parse_admin_json_value(value, "value")
     try:
-        current_response = jira.get_project_property(project_id_or_key, property_key)
+        current_response = await run_jira_fetcher_call(
+            jira.get_project_property, project_id_or_key, property_key
+        )
     except HTTPError as error:
         if not _is_not_found(error):
             raise
@@ -2821,10 +2903,12 @@ async def set_project_property(
             indent=2,
             ensure_ascii=False,
         )
-    apply_response = jira.set_project_property(
-        project_id_or_key, property_key, candidate
+    apply_response = await run_jira_fetcher_call(
+        jira.set_project_property, project_id_or_key, property_key, candidate
     )
-    reread = jira.get_project_property(project_id_or_key, property_key)
+    reread = await run_jira_fetcher_call(
+        jira.get_project_property, project_id_or_key, property_key
+    )
     actual = reread.get("value")
     return json.dumps(
         {
@@ -2854,7 +2938,9 @@ async def delete_project_property(
     """Delete a custom project property and verify that it is gone."""
     jira = await get_jira_fetcher(ctx)
     try:
-        before = jira.get_project_property(project_id_or_key, property_key)
+        before = await run_jira_fetcher_call(
+            jira.get_project_property, project_id_or_key, property_key
+        )
     except HTTPError as error:
         if not _is_not_found(error):
             raise
@@ -2867,9 +2953,13 @@ async def delete_project_property(
             indent=2,
             ensure_ascii=False,
         )
-    apply_response = jira.delete_project_property(project_id_or_key, property_key)
+    apply_response = await run_jira_fetcher_call(
+        jira.delete_project_property, project_id_or_key, property_key
+    )
     try:
-        jira.get_project_property(project_id_or_key, property_key)
+        await run_jira_fetcher_call(
+            jira.get_project_property, project_id_or_key, property_key
+        )
     except HTTPError as error:
         if not _is_not_found(error):
             raise
@@ -2904,9 +2994,13 @@ async def inspect_agile_governance(
 ) -> str:
     """Run read-only board/workflow alignment checks for Agile governance."""
     jira = await get_jira_fetcher(ctx)
-    board_configuration = jira.get_board_configuration(board_id)
+    board_configuration = await run_jira_fetcher_call(
+        jira.get_board_configuration, board_id
+    )
     workflow = (
-        jira.get_workflow(workflow_id=workflow_id, workflow_name=None)
+        await run_jira_fetcher_call(
+            jira.get_workflow, workflow_id=workflow_id, workflow_name=None
+        )
         if workflow_id
         else None
     )

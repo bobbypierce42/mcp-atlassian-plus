@@ -62,6 +62,16 @@ async def test_check_admin_write_access_blocks_when_disabled():
 
 
 @pytest.mark.asyncio
+async def test_check_admin_write_access_blocks_in_read_only_mode():
+    @check_admin_write_access
+    async def dummy_admin_tool(ctx):
+        return "updated"
+
+    with pytest.raises(ToolError, match="read-only mode"):
+        await dummy_admin_tool(DummyContext(read_only=True, admin_write_enabled=True))
+
+
+@pytest.mark.asyncio
 async def test_check_admin_write_access_allows_when_enabled():
     @check_admin_write_access
     async def dummy_admin_tool(ctx):
