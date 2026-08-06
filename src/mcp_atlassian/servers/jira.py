@@ -4,7 +4,8 @@ import asyncio
 import base64
 import json
 import logging
-from typing import Annotated, Any
+from pathlib import Path
+from typing import Annotated, Any, Literal, cast
 
 from fastmcp import Context
 from mcp.types import BlobResourceContents, EmbeddedResource, ImageContent, TextContent
@@ -16,13 +17,16 @@ from mcp_atlassian.jira.agile_governance import evaluate_board_governance
 from mcp_atlassian.jira.constants import DEFAULT_READ_JIRA_FIELDS
 from mcp_atlassian.jira.forms_common import convert_datetime_to_timestamp
 from mcp_atlassian.jira.workflow_administration import (
+    annotate_workflow_capabilities,
     validate_workflow_update_payload,
 )
 from mcp_atlassian.jira.workflow_change_control import (
     build_candidate_change_result,
     build_change_result,
+    classify_candidate_divergence,
     diff_candidate_payload,
     diff_workflow_payload,
+    non_configurable_workflow_rule_keys,
     normalize_workflow_payload,
     unsupported_workflow_rule_keys,
     workflow_hash,
@@ -240,24 +244,44 @@ def _parse_admin_json_value(value: str, field_name: str) -> Any:
     return parsed
 
 
-def _parse_admin_id_list(value: str | None, field_name: str) -> list[str] | None:
+def _parse_admin_id_list(
+    value: str | list[str] | None, field_name: str
+) -> list[str] | None:
     """Parse a comma-separated or JSON-array administration identifier list."""
-    if value is None or not value.strip():
+    if value is None:
         return None
+    if isinstance(value, str) and not value.strip():
+        return None
+    not_a_list_msg = (
+        f"{field_name} must be a comma-separated string, JSON array, "
+        f"or non-empty list; received {value!r}"
+    )
+    if isinstance(value, list):
+        result = [str(item).strip() for item in value if str(item).strip()]
+        if not result:
+            raise ValueError(not_a_list_msg)
+        return result
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(not_a_list_msg)
     stripped = value.strip()
     if stripped.startswith("["):
         try:
             parsed = json.loads(stripped)
         except json.JSONDecodeError as e:
-            raise ValueError(f"{field_name} is not valid JSON: {e}") from e
-        if not isinstance(parsed, list):
-            raise ValueError(
-                f"{field_name} must be a JSON array or comma-separated list"
+            invalid_json_msg = (
+                f"{field_name} must be a comma-separated string or JSON array; "
+                f"received {value!r}: {e}"
             )
+            raise ValueError(invalid_json_msg) from e
+        if not isinstance(parsed, list):
+            not_an_array_msg = f"{field_name} must be a JSON array; received {value!r}"
+            raise ValueError(not_an_array_msg)
         result = [str(item).strip() for item in parsed if str(item).strip()]
     else:
         result = [item.strip() for item in stripped.split(",") if item.strip()]
-    return result or None
+    if not result:
+        raise ValueError(not_a_list_msg)
+    return result
 
 
 def _extract_workflow_candidate(
@@ -331,13 +355,17 @@ def _workflow_editability_error(workflow: dict[str, Any]) -> dict[str, str] | No
     if workflow.get("isEditable") is False:
         return {
             "type": "workflow_not_editable",
-            "message": "Jira marked this workflow as not editable; no write was attempted.",
+            "message": (
+                "Jira marked this workflow as not editable; no write was attempted."
+            ),
         }
     operations = workflow.get("operations")
     if isinstance(operations, dict) and operations.get("canEdit") is False:
         return {
             "type": "workflow_not_editable",
-            "message": "Jira marked workflow editing as unavailable; no write was attempted.",
+            "message": (
+                "Jira marked workflow editing as unavailable; no write was attempted."
+            ),
         }
     return None
 
@@ -409,6 +437,91 @@ def _workflow_scheme_id_for_project(
         if association.get("workflowSchemeId") is not None:
             return str(association["workflowSchemeId"])
     return None
+
+
+def _workflow_version_number(value: Any) -> int | None:
+    """Extract a workflow version number from a graph or update envelope."""
+    if not isinstance(value, dict):
+        return None
+    workflows = value.get("workflows")
+    if isinstance(workflows, list) and workflows:
+        first = workflows[0]
+        if isinstance(first, dict):
+            version = first.get("version")
+            if isinstance(version, dict) and isinstance(
+                version.get("versionNumber"), int
+            ):
+                return cast(int, version["versionNumber"])
+    workflow = value.get("workflow")
+    if isinstance(workflow, dict):
+        version = workflow.get("version")
+        if isinstance(version, dict) and isinstance(version.get("versionNumber"), int):
+            return cast(int, version["versionNumber"])
+    version = value.get("version")
+    if isinstance(version, dict) and isinstance(version.get("versionNumber"), int):
+        return cast(int, version["versionNumber"])
+    return None
+
+
+def _shape_workflow_result(
+    result: dict[str, Any], response_detail: Literal["summary", "diff", "full"]
+) -> dict[str, Any]:
+    """Bound workflow change output while retaining safety signals."""
+    if response_detail == "full":
+        return result
+
+    changes = result.get("substantive_divergence", result.get("diff", []))
+    if not isinstance(changes, list):
+        changes = []
+    cosmetic = result.get("cosmetic_divergence", [])
+    if not isinstance(cosmetic, list):
+        cosmetic = []
+    if response_detail == "summary":
+        validation = result.get("validation")
+        errors = (
+            validation.get("errors", [])
+            if isinstance(validation, dict)
+            and isinstance(validation.get("errors", []), list)
+            else []
+        )
+        summary: dict[str, Any] = {
+            "target": result.get("target"),
+            "write_performed": result.get("write_performed", False),
+            "version_before": result.get("version_before"),
+            "version_after": result.get("version_after"),
+            "change_counts": result.get(
+                "change_counts", {"add": 0, "remove": 0, "replace": 0}
+            ),
+            "errors": errors,
+            "verified": (
+                result.get("verification", {}).get("verified")
+                if isinstance(result.get("verification"), dict)
+                else None
+            ),
+            "substantive_divergence_count": len(changes),
+            "cosmetic_divergence_count": len(cosmetic),
+        }
+        if not changes:
+            summary["diff"] = []
+        for key in ("error", "validation", "verification"):
+            if key in result:
+                summary[key] = result[key]
+        return summary
+
+    max_items = 100
+    truncated = len(changes) > max_items or len(cosmetic) > max_items
+    shaped = dict(result)
+    shaped["diff"] = changes[:max_items]
+    shaped["substantive_divergence"] = changes[:max_items]
+    shaped["cosmetic_divergence"] = cosmetic[:max_items]
+    if truncated:
+        shaped["diff_truncation"] = {
+            "truncated": True,
+            "max_items": max_items,
+            "substantive_total": len(changes),
+            "cosmetic_total": len(cosmetic),
+        }
+    return shaped
 
 
 def _task_id_from_response(response: dict[str, Any]) -> str | None:
@@ -1613,7 +1726,7 @@ async def get_status(
 async def map_statuses(
     ctx: Context,
     status_ids: Annotated[
-        str | None,
+        str | list[str] | None,
         Field(
             description=(
                 "Optional comma-separated or JSON-array status IDs. "
@@ -1688,7 +1801,67 @@ async def get_workflow_capabilities(
         project_id=project_id,
         issue_type_id=issue_type_id,
     )
-    return json.dumps(capabilities, indent=2, ensure_ascii=False)
+    return json.dumps(
+        annotate_workflow_capabilities(capabilities), indent=2, ensure_ascii=False
+    )
+
+
+@jira_mcp.tool(
+    tags={"jira", "read", "toolset:jira_workflows"},
+    annotations={"title": "Get Workflow Rule Schemas", "readOnlyHint": True},
+)
+async def get_workflow_rule_schemas(
+    ctx: Context,
+    rule_keys: Annotated[
+        str | list[str] | None,
+        Field(
+            description=(
+                "Optional comma-separated string, JSON array, or list of native "
+                "rule keys. When omitted, return all documented schemas."
+            )
+        ),
+    ] = None,
+) -> str:
+    """Return parameter names, types, cardinality, and allowed values for native rules."""
+    jira = await get_jira_fetcher(ctx)
+    schemas = await run_jira_fetcher_call(
+        jira.get_workflow_rule_schemas,
+        rule_keys=_parse_admin_id_list(rule_keys, "rule_keys"),
+    )
+    return json.dumps(schemas, indent=2, ensure_ascii=False)
+
+
+@jira_mcp.tool(
+    tags={"jira", "read", "toolset:jira_workflows"},
+    annotations={"title": "List Workflow Versions", "readOnlyHint": True},
+)
+async def list_workflow_versions(
+    ctx: Context,
+    workflow_id: Annotated[str, Field(description="Workflow entity ID.")],
+) -> str:
+    """List retained Jira workflow versions; Jira history is time-limited."""
+    jira = await get_jira_fetcher(ctx)
+    versions = await run_jira_fetcher_call(jira.list_workflow_versions, workflow_id)
+    return json.dumps(versions, indent=2, ensure_ascii=False)
+
+
+@jira_mcp.tool(
+    tags={"jira", "read", "toolset:jira_workflows"},
+    annotations={"title": "Get Workflow Version", "readOnlyHint": True},
+)
+async def get_workflow_version(
+    ctx: Context,
+    workflow_id: Annotated[str, Field(description="Workflow entity ID.")],
+    version: Annotated[
+        int, Field(description="Retained workflow version number.", ge=1)
+    ],
+) -> str:
+    """Read one retained workflow version from Jira's official history API."""
+    jira = await get_jira_fetcher(ctx)
+    workflow_version = await run_jira_fetcher_call(
+        jira.get_workflow_version, workflow_id, version
+    )
+    return json.dumps(workflow_version, indent=2, ensure_ascii=False)
 
 
 @jira_mcp.tool(
@@ -1745,6 +1918,46 @@ async def export_workflow(
 
 @jira_mcp.tool(
     tags={"jira", "read", "toolset:jira_workflows"},
+    annotations={"title": "Snapshot Workflow", "readOnlyHint": True},
+)
+async def snapshot_workflow(
+    ctx: Context,
+    workflow_id: Annotated[str, Field(description="Workflow entity ID.")],
+    path: Annotated[
+        str,
+        Field(description="Local JSON path where the normalized snapshot is saved."),
+    ],
+) -> str:
+    """Save a normalized workflow snapshot locally without changing Jira."""
+    if not path.strip():
+        raise ValueError("path is required")
+    jira = await get_jira_fetcher(ctx)
+    snapshot = await run_jira_fetcher_call(
+        jira.get_workflow_snapshot,
+        workflow_id=workflow_id,
+        workflow_name=None,
+    )
+    normalized = normalize_workflow_payload(snapshot)
+    saved = {
+        "workflow": normalized["workflow"],
+        "statuses": normalized["statuses"],
+        "hash": workflow_hash(normalized),
+    }
+    target = Path(path).expanduser()
+    if not target.parent.exists():
+        raise ValueError(f"Snapshot parent directory does not exist: {target.parent}")
+    target.write_text(
+        json.dumps(saved, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    return json.dumps(
+        {"workflow_id": workflow_id, "path": str(target), "hash": saved["hash"]},
+        indent=2,
+        ensure_ascii=False,
+    )
+
+
+@jira_mcp.tool(
+    tags={"jira", "read", "toolset:jira_workflows"},
     annotations={"title": "Diff Workflow Definition", "readOnlyHint": True},
 )
 async def diff_workflow(
@@ -1754,6 +1967,10 @@ async def diff_workflow(
         str,
         Field(description="Complete candidate workflow graph as a JSON object string."),
     ],
+    response_detail: Annotated[
+        Literal["summary", "diff", "full"],
+        Field(description="Response size: summary, bounded diff, or full."),
+    ] = "summary",
 ) -> str:
     """Produce a deterministic diff without validating or applying a change."""
     jira = await get_jira_fetcher(ctx)
@@ -1765,7 +1982,11 @@ async def diff_workflow(
     )
     candidate_snapshot = _workflow_snapshot_candidate(candidate, current_snapshot)
     result = build_change_result(workflow_id, current_snapshot, candidate_snapshot)
-    return json.dumps(result, indent=2, ensure_ascii=False)
+    return json.dumps(
+        _shape_workflow_result(result, response_detail),
+        indent=2,
+        ensure_ascii=False,
+    )
 
 
 @jira_mcp.tool(
@@ -1780,8 +2001,10 @@ async def validate_workflow_update(
             description=(
                 "Official WorkflowUpdateRequest JSON object string. For graph-only "
                 "edits that reuse existing statuses, omit top-level statuses or "
-                "set it to []; include name, statusCategory, and statusReference "
-                "only for actual status edits."
+                "set it to []; an entry with id references an existing status, so "
+                "name, statusCategory, and description are optional. Numeric "
+                "statusReference values are valid. Accept statusCategory as "
+                "TODO|IN_PROGRESS|DONE or new|indeterminate|done."
             )
         ),
     ],
@@ -1791,6 +2014,10 @@ async def validate_workflow_update(
             description="Comma-separated validation levels; defaults to ERROR,WARNING."
         ),
     ] = None,
+    response_detail: Annotated[
+        Literal["summary", "diff", "full"],
+        Field(description="Response size: summary, bounded diff, or full."),
+    ] = "summary",
 ) -> str:
     """Validate a workflow update with Jira without applying it."""
     jira = await get_jira_fetcher(ctx)
@@ -1802,8 +2029,17 @@ async def validate_workflow_update(
     validation = await run_jira_fetcher_call(
         jira.validate_workflow_update, payload, levels
     )
+    result = {
+        "target": "workflow-update",
+        "write_performed": False,
+        "validation": validation,
+        "diff": [],
+        "substantive_divergence": [],
+        "cosmetic_divergence": [],
+        "change_counts": {"add": 0, "remove": 0, "replace": 0},
+    }
     return json.dumps(
-        {"write_performed": False, "validation": validation},
+        _shape_workflow_result(result, response_detail),
         indent=2,
         ensure_ascii=False,
     )
@@ -1824,8 +2060,10 @@ async def apply_workflow_update(
             description=(
                 "Official WorkflowUpdateRequest JSON object string. For graph-only "
                 "edits that reuse existing statuses, omit top-level statuses or "
-                "set it to []; include name, statusCategory, and statusReference "
-                "only for actual status edits."
+                "set it to []; an entry with id references an existing status, so "
+                "name, statusCategory, and description are optional. Numeric "
+                "statusReference values are valid. Accept statusCategory as "
+                "TODO|IN_PROGRESS|DONE or new|indeterminate|done."
             )
         ),
     ],
@@ -1835,6 +2073,10 @@ async def apply_workflow_update(
             description="Comma-separated validation levels; defaults to ERROR,WARNING."
         ),
     ] = None,
+    response_detail: Annotated[
+        Literal["summary", "diff", "full"],
+        Field(description="Response size: summary, bounded diff, or full."),
+    ] = "summary",
 ) -> str:
     """Validate, apply, reread, and verify one workflow update."""
     jira = await get_jira_fetcher(ctx)
@@ -1853,7 +2095,11 @@ async def apply_workflow_update(
                 "details": shape_errors,
             },
         )
-        return json.dumps(result, indent=2, ensure_ascii=False)
+        return json.dumps(
+            _shape_workflow_result(result, response_detail),
+            indent=2,
+            ensure_ascii=False,
+        )
 
     current_snapshot = await run_jira_fetcher_call(
         jira.get_workflow_snapshot,
@@ -1865,6 +2111,8 @@ async def apply_workflow_update(
     initial_result = build_candidate_change_result(
         workflow_id, current_payload, payload
     )
+    initial_result["version_before"] = _workflow_version_number(current_payload)
+    initial_result["version_after"] = _workflow_version_number(candidate)
     if not _workflow_version_matches(current_workflow, candidate):
         initial_result["error"] = {
             "type": "stale_workflow_version",
@@ -1875,18 +2123,31 @@ async def apply_workflow_update(
             "current_version": current_workflow.get("version"),
             "candidate_version": candidate_version,
         }
-        return json.dumps(initial_result, indent=2, ensure_ascii=False)
+        return json.dumps(
+            _shape_workflow_result(initial_result, response_detail),
+            indent=2,
+            ensure_ascii=False,
+        )
     if not initial_result["diff"]:
-        return json.dumps(initial_result, indent=2, ensure_ascii=False)
+        return json.dumps(
+            _shape_workflow_result(initial_result, response_detail),
+            indent=2,
+            ensure_ascii=False,
+        )
 
     editability_error = _workflow_editability_error(current_workflow)
     if editability_error is not None:
         initial_result["error"] = editability_error
-        return json.dumps(initial_result, indent=2, ensure_ascii=False)
+        return json.dumps(
+            _shape_workflow_result(initial_result, response_detail),
+            indent=2,
+            ensure_ascii=False,
+        )
 
     capabilities = await run_jira_fetcher_call(
         jira.get_workflow_capabilities, workflow_id=workflow_id
     )
+    capabilities = annotate_workflow_capabilities(capabilities)
     unsupported_rule_keys = unsupported_workflow_rule_keys(payload, capabilities)
     if unsupported_rule_keys:
         initial_result["error"] = {
@@ -1897,7 +2158,29 @@ async def apply_workflow_update(
             ),
             "rule_keys": unsupported_rule_keys,
         }
-        return json.dumps(initial_result, indent=2, ensure_ascii=False)
+        return json.dumps(
+            _shape_workflow_result(initial_result, response_detail),
+            indent=2,
+            ensure_ascii=False,
+        )
+    non_configurable_rule_keys = non_configurable_workflow_rule_keys(
+        current_payload, payload, capabilities
+    )
+    if non_configurable_rule_keys:
+        initial_result["error"] = {
+            "type": "unsupported_workflow_rule_configuration",
+            "message": (
+                "The candidate changes a rule configuration owned by an app/editor. "
+                "The public Jira API does not expose a safe configuration contract; "
+                "no write was attempted."
+            ),
+            "rule_keys": non_configurable_rule_keys,
+        }
+        return json.dumps(
+            _shape_workflow_result(initial_result, response_detail),
+            indent=2,
+            ensure_ascii=False,
+        )
 
     levels = _parse_admin_id_list(validation_levels, "validation_levels") or [
         "ERROR",
@@ -1923,7 +2206,11 @@ async def apply_workflow_update(
             "type": error_type,
             "message": "Jira rejected the workflow update during validation.",
         }
-        return json.dumps(initial_result, indent=2, ensure_ascii=False)
+        return json.dumps(
+            _shape_workflow_result(initial_result, response_detail),
+            indent=2,
+            ensure_ascii=False,
+        )
 
     apply_response = await run_jira_fetcher_call(jira.apply_workflow_update, payload)
     task_id = _task_id_from_response(apply_response)
@@ -1938,9 +2225,11 @@ async def apply_workflow_update(
     reread_payload = _workflow_snapshot_update_payload(reread_snapshot)
     verification_expected = _without_workflow_versions(payload)
     verification_actual = _without_workflow_versions(reread_payload)
-    verification_diff = diff_candidate_payload(
+    verification = classify_candidate_divergence(
         verification_actual, verification_expected
     )
+    substantive_divergence = verification["substantive_divergence"]
+    cosmetic_divergence = verification["cosmetic_divergence"]
     result = build_candidate_change_result(
         workflow_id,
         current_payload,
@@ -1948,16 +2237,24 @@ async def apply_workflow_update(
         validation=validation,
         write_performed=True,
         verification={
-            "verified": not verification_diff,
-            "diff": verification_diff,
+            "verified": not substantive_divergence,
+            "diff": substantive_divergence,
+            "substantive_divergence": substantive_divergence,
+            "cosmetic_divergence": cosmetic_divergence,
             "expected_hash": workflow_hash(verification_expected),
             "actual_hash": workflow_hash(verification_actual),
         },
     )
+    result["version_before"] = _workflow_version_number(current_payload)
+    result["version_after"] = _workflow_version_number(reread_payload)
     result["apply_response"] = apply_response
     if task_result is not None:
         result["task"] = task_result
-    return json.dumps(result, indent=2, ensure_ascii=False)
+    return json.dumps(
+        _shape_workflow_result(result, response_detail),
+        indent=2,
+        ensure_ascii=False,
+    )
 
 
 async def _workflow_scheme_update_preflight(

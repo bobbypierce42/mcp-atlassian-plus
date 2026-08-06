@@ -26,6 +26,12 @@ The intended sequence is:
 5. Apply only after explicit confirmation.
 6. Reread Jira and return a structured diff and verification result.
 
+Workflow change tools return a bounded `summary` by default. Pass
+`response_detail="diff"` for the first 100 substantive/cosmetic entries plus a
+`diff_truncation` marker when more exist, or `response_detail="full"` when the
+complete payload is needed. The summary includes write state, versions,
+change counts, errors, and verification state.
+
 An unchanged workflow returns an empty diff and does not call validation or the
 write endpoint. Workflow and scheme updates include the Jira version identity;
 the MCP refuses a stale candidate when the current version no longer matches.
@@ -85,12 +91,15 @@ Validate without applying:
 }
 ```
 
-For an existing global status, do not put a reference-only object in the
-top-level `statuses` array. Jira's official `WorkflowStatusUpdate` schema
-requires `name`, `statusCategory`, and `statusReference` when that array is
-used for status edits. Omit the top-level `statuses` property, or set it to
-`[]`, when changing only the workflow graph; keep each nested workflow status
-layout's `statusReference` and properties intact.
+For an existing status, an entry with `id` is a reference, not a request to
+edit the status. Its `name`, `statusCategory`, and `description` are optional;
+the MCP preserves the reference and does not invent a global-status edit.
+`statusReference` accepts the numeric status ID returned by Jira. Omit the
+top-level `statuses` property, or set it to `[]`, when changing only the
+workflow graph; keep each nested workflow status layout's `statusReference`
+and properties intact. New statuses still require their full definition.
+Both Jira's write category vocabulary (`TODO`, `IN_PROGRESS`, `DONE`) and the
+read vocabulary (`new`, `indeterminate`, `done`) are accepted and normalized.
 
 The example is intentionally only a shape illustration. A real update must
 include the complete workflow graph, including every transition's actions,
@@ -114,6 +123,14 @@ performs local shape/version checks and the official required-status-mappings
 preflight, and never calls the scheme update endpoint. The write tool also has
 an explicit `validate_only` mode for callers that have the administration
 toolset enabled.
+
+Native rule parameter guidance is available through
+`jira_get_workflow_rule_schemas`. It covers the documented system rules,
+including the single-value `previousStatusIds` limit on
+`system:previous-status-validator`. `jira_get_workflow_capabilities` also
+marks each system, Connect, and Forge rule with `configurable_via_api`.
+Entries with `createUrl` are editor-owned and are reported as
+`configurable_via_api: false`.
 
 ## Official Cloud API coverage
 
@@ -143,7 +160,10 @@ cannot use it as a general-purpose editor for Jira or marketplace rules. The
 MCP therefore preserves and updates supported rule collections embedded in the
 official workflow graph (`conditions`, `validators`, `actions`, and `triggers`)
 and fails closed when the tenant does not advertise a rule key through the
-workflow-capabilities response.
+workflow-capabilities response. In particular, JMWE Cloud editor URLs are
+metadata for the app's editor, not a public MCP configuration contract; this
+server preserves those rules and refuses to guess their app-specific
+configuration.
 
 ## Permissions and scopes
 
@@ -209,12 +229,16 @@ Board custom properties are limited to valid non-null JSON values of at most
 
 ## Snapshot and rollback guidance
 
-Before a write, save the complete export returned by the MCP, including its
-hash and workflow/scheme version. Keep the original JSON outside the repository
-if it contains tenant-specific configuration. A rollback is a new explicit
-versioned update made from that snapshot after rereading the current version;
-never replay an old version blindly. For active workflow schemes, prefer the
-draft lifecycle and publish only after reviewing required status migrations.
+Before a write, use `jira_snapshot_workflow(workflow_id, path)` or save the
+complete export returned by the MCP, including its hash and workflow/scheme
+version. `jira_list_workflow_versions` and `jira_get_workflow_version` expose
+Jira's retained history; stored workflow data is time-limited. Workflow
+versions are monotonic and Jira's public API has no restore operation. A
+rollback is therefore a new explicit versioned update made from a snapshot
+after rereading the current version; never replay an old version blindly, and
+do not assume a deleted transition ID can be reused. For active workflow
+schemes, prefer the draft lifecycle and publish only after reviewing required
+status migrations.
 
 The MCP does not promise a transaction across a workflow update, a scheme
 mapping, and a board setting. Treat each as an independently verified change

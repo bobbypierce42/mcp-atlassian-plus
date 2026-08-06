@@ -7,6 +7,10 @@ from requests.exceptions import HTTPError
 
 from mcp_atlassian.jira import JiraConfig
 from mcp_atlassian.jira.workflow_administration import WorkflowAdministrationMixin
+from tests.fixtures.jira_workflow_admin import (
+    canonical_workflow_graph,
+    malformed_update_payloads,
+)
 
 
 @pytest.fixture
@@ -304,14 +308,48 @@ def test_validate_workflow_only_update_omits_top_level_status_edits(
 def test_validate_workflow_update_rejects_reference_only_status_edit(
     workflow_mixin: WorkflowAdministrationMixin,
 ) -> None:
-    """Partial top-level status edits remain invalid under Jira's API schema."""
+    """Existing statuses may be supplied as reference-only entries."""
     candidate = _workflow_update_payload()
-    candidate["statuses"] = [{"statusReference": "10000"}]
+    candidate["statuses"] = [{"id": "10000", "statusReference": "10000"}]
+    workflow_mixin.jira.post.return_value = {"errors": []}
 
-    with pytest.raises(ValueError, match="statuses/0/name"):
-        workflow_mixin.validate_workflow_update(candidate)
+    assert workflow_mixin.validate_workflow_update(candidate) == {"errors": []}
+    workflow_mixin.jira.post.assert_called_once()
 
-    workflow_mixin.jira.post.assert_not_called()
+
+def test_validate_workflow_update_normalizes_read_status_category(
+    workflow_mixin: WorkflowAdministrationMixin,
+) -> None:
+    """Read-category values are translated to Jira's write vocabulary."""
+    candidate = _workflow_update_payload()
+    candidate["statuses"][0]["statusCategory"] = "new"
+    workflow_mixin.jira.post.return_value = {"errors": []}
+
+    workflow_mixin.validate_workflow_update(candidate)
+
+    sent_payload = workflow_mixin.jira.post.call_args.kwargs["data"]["payload"]
+    assert sent_payload["statuses"][0]["statusCategory"] == "TODO"
+
+
+def test_recorded_fixture_round_trips_through_payload_validator() -> None:
+    """WI-00 fixture coverage proves the canonical graph is complete."""
+    from mcp_atlassian.jira.workflow_administration import (
+        validate_workflow_update_payload,
+    )
+
+    payloads = malformed_update_payloads()
+    validate_workflow_update_payload(payloads["missing_statuses"])
+    validate_workflow_update_payload(payloads["reference_only"])
+    validate_workflow_update_payload(payloads["read_category"])
+
+
+def test_recorded_graph_contains_transition_rule_collections() -> None:
+    """The fixture preserves conditions, validators, actions, and triggers."""
+    graph = canonical_workflow_graph()
+    assert all(
+        key in graph["transitions"][0]
+        for key in ("conditions", "validators", "actions", "triggers")
+    )
 
 
 def test_apply_workflow_update_uses_official_bulk_update_endpoint(
@@ -465,3 +503,80 @@ def test_workflow_admin_operations_fail_on_data_center(
 
     with pytest.raises(ValueError, match="Jira Cloud"):
         workflow_mixin.get_workflow_capabilities()
+
+
+def test_capabilities_annotate_app_editor_rules_as_not_api_configurable(
+    workflow_mixin: WorkflowAdministrationMixin,
+) -> None:
+    """WI-10: editor-owned rules must be visible as non-configurable."""
+    workflow_mixin.jira.get.return_value = {
+        "systemRules": [{"ruleKey": "system:update-field"}],
+        "connectRules": [
+            {
+                "ruleKey": "connect:jmwe-rule",
+                "createUrl": "/plugins/jmwe/create",
+                "editUrl": "/plugins/jmwe/edit",
+            }
+        ],
+        "forgeRules": [{"ruleKey": "forge:rule"}],
+    }
+
+    result = workflow_mixin.get_workflow_capabilities(workflow_id="workflow-1")
+
+    assert result["systemRules"][0]["configurable_via_api"] is True
+    assert result["connectRules"][0]["configurable_via_api"] is False
+    assert result["forgeRules"][0]["configurable_via_api"] is True
+
+
+def test_rule_schema_discovery_documents_previous_status_cardinality(
+    workflow_mixin: WorkflowAdministrationMixin,
+) -> None:
+    """WI-09: native rule parameter cardinality is discoverable."""
+    result = workflow_mixin.get_workflow_rule_schemas(
+        rule_keys=["system:previous-status-validator"]
+    )
+
+    schema = result["rules"][0]
+    previous_status = next(
+        item for item in schema["parameters"] if item["name"] == "previousStatusIds"
+    )
+    assert previous_status["max_items"] == 1
+    assert previous_status["cardinality"] == "single"
+
+
+def test_workflow_history_uses_official_payloads(
+    workflow_mixin: WorkflowAdministrationMixin,
+) -> None:
+    """WI-11: history calls use the documented Cloud workflow endpoints."""
+    workflow_mixin.jira.post.side_effect = [
+        {"values": [{"version": 17}]},
+        {"workflow": {"version": {"versionNumber": 17}}},
+    ]
+
+    assert workflow_mixin.list_workflow_versions("workflow-1") == {
+        "values": [{"version": 17}]
+    }
+    assert workflow_mixin.get_workflow_version("workflow-1", 17) == {
+        "workflow": {"version": {"versionNumber": 17}}
+    }
+    assert workflow_mixin.jira.post.call_args_list == [
+        call(
+            "https://test.atlassian.net/rest/api/3/workflow/history/list",
+            data={"workflowId": "workflow-1"},
+            params=None,
+        ),
+        call(
+            "https://test.atlassian.net/rest/api/3/workflow/history",
+            data={"workflowId": "workflow-1", "version": 17},
+            params=None,
+        ),
+    ]
+
+
+def test_restore_workflow_version_fails_closed_without_api_write(
+    workflow_mixin: WorkflowAdministrationMixin,
+) -> None:
+    """WI-11: Jira's public API has no restore operation."""
+    with pytest.raises(ValueError, match="restore.*not supported"):
+        workflow_mixin.restore_workflow_version("workflow-1", 17)
+    workflow_mixin.jira.post.assert_not_called()

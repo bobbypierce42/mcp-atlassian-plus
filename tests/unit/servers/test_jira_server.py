@@ -32,6 +32,7 @@ from tests.fixtures.jira_mocks import (
     MOCK_JIRA_ISSUE_RESPONSE_SIMPLIFIED,
     MOCK_JIRA_JQL_RESPONSE_SIMPLIFIED,
 )
+from tests.fixtures.jira_workflow_admin import canonical_workflow_graph
 
 logger = logging.getLogger(__name__)
 
@@ -532,15 +533,18 @@ def test_jira_mcp(mock_jira_fetcher, mock_base_jira_config):
         get_user_profile,
         get_workflow,
         get_workflow_capabilities,
+        get_workflow_rule_schemas,
         get_workflow_scheme_draft,
         get_workflow_scheme_project_associations,
         get_workflow_scheme_required_mappings,
         get_workflow_schemes,
+        get_workflow_version,
         get_worklog,
         inspect_agile_governance,
         link_to_epic,
         list_board_settings,
         list_statuses,
+        list_workflow_versions,
         list_workflows,
         map_statuses,
         move_issue,
@@ -555,6 +559,7 @@ def test_jira_mcp(mock_jira_fetcher, mock_base_jira_config):
         set_board_property,
         set_project_feature_state,
         set_project_property,
+        snapshot_workflow,
         toggle_board_feature,
         transition_issue,
         update_issue,
@@ -627,17 +632,21 @@ def test_jira_mcp(mock_jira_fetcher, mock_base_jira_config):
     jira_sub_mcp.add_tool(get_status)
     jira_sub_mcp.add_tool(map_statuses)
     jira_sub_mcp.add_tool(get_workflow_capabilities)
+    jira_sub_mcp.add_tool(get_workflow_rule_schemas)
+    jira_sub_mcp.add_tool(get_workflow_version)
     jira_sub_mcp.add_tool(preview_workflow)
     jira_sub_mcp.add_tool(get_workflow_scheme_draft)
     jira_sub_mcp.add_tool(get_workflow_scheme_project_associations)
     jira_sub_mcp.add_tool(get_workflow_scheme_required_mappings)
     jira_sub_mcp.add_tool(get_workflow_schemes)
     jira_sub_mcp.add_tool(list_workflows)
+    jira_sub_mcp.add_tool(list_workflow_versions)
     jira_sub_mcp.add_tool(assign_workflow_scheme_to_project)
     jira_sub_mcp.add_tool(apply_workflow_update)
     jira_sub_mcp.add_tool(create_workflow_scheme_draft)
     jira_sub_mcp.add_tool(diff_workflow)
     jira_sub_mcp.add_tool(export_workflow)
+    jira_sub_mcp.add_tool(snapshot_workflow)
     jira_sub_mcp.add_tool(publish_workflow_scheme_draft)
     jira_sub_mcp.add_tool(update_workflow_scheme)
     jira_sub_mcp.add_tool(update_workflow_scheme_draft)
@@ -895,6 +904,28 @@ async def test_map_statuses_parses_ids_without_coercing_them(
 
 
 @pytest.mark.anyio
+async def test_map_statuses_accepts_repeated_list_ids(jira_client, mock_jira_fetcher):
+    """Repeated/list-valued MCP inputs use the same normalized ID list."""
+    mock_jira_fetcher.map_statuses.return_value = {"status_ids": ["10200", "3"]}
+
+    response = await jira_client.call_tool(
+        "jira_map_statuses",
+        {"status_ids": ["10200", "3"]},
+    )
+
+    assert json.loads(response.content[0].text) == {"status_ids": ["10200", "3"]}
+    mock_jira_fetcher.map_statuses.assert_called_once_with(
+        status_ids=["10200", "3"],
+        project_id=None,
+        include_global_statuses=True,
+        search_string=None,
+        status_category=None,
+        max_results=50,
+        include_project_usages=True,
+    )
+
+
+@pytest.mark.anyio
 async def test_export_workflow_returns_normalized_snapshot(
     jira_client, mock_jira_fetcher
 ):
@@ -1038,6 +1069,11 @@ async def test_apply_workflow_update_allows_omitted_top_level_status_edits(
     content = json.loads(response.content[0].text)
     assert content["write_performed"] is True
     assert content["verification"]["verified"] is True
+    assert content["version_before"] == 1
+    assert content["version_after"] == 1
+    assert content["change_counts"]["replace"] == 1
+    assert content["errors"] == []
+    assert len(response.content[0].text) < 2048
     mock_jira_fetcher.validate_workflow_update.assert_called_once_with(
         payload, ["ERROR", "WARNING"]
     )
@@ -5899,3 +5935,179 @@ async def test_jira_analysis_tools_return_structured_errors(
 
     assert content["success"] is False
     assert content["error"] == "service unavailable"
+
+
+@pytest.mark.anyio
+async def test_diff_workflow_summary_is_bounded_and_structured(
+    jira_client, mock_jira_fetcher
+):
+    """WI-07: summary detail omits an oversized operation list."""
+    current = canonical_workflow_graph()
+    candidate = canonical_workflow_graph()
+    candidate["description"] = "Changed"
+    mock_jira_fetcher.get_workflow_snapshot.return_value = {
+        "workflow": current,
+        "statuses": [],
+    }
+
+    response = await jira_client.call_tool(
+        "jira_diff_workflow",
+        {
+            "workflow_id": "workflow-1",
+            "candidate_workflow": json.dumps(candidate),
+            "response_detail": "summary",
+        },
+    )
+
+    content = json.loads(response.content[0].text)
+    assert content["change_counts"]["replace"] == 1
+    assert content["substantive_divergence_count"] == 1
+    assert "cosmetic_divergence_count" in content
+    assert len(response.content[0].text) < 2048
+
+
+@pytest.mark.anyio
+async def test_apply_verification_ignores_server_order_and_rule_ids(
+    jira_client, mock_jira_fetcher
+):
+    """WI-05: cosmetic reread differences must not make verification false."""
+    before = canonical_workflow_graph()
+    candidate = canonical_workflow_graph()
+    candidate["description"] = "Candidate"
+    reread = canonical_workflow_graph()
+    reread["description"] = "Candidate"
+    reread["statuses"] = list(reversed(reread["statuses"]))
+    reread["transitions"] = list(reversed(reread["transitions"]))
+    start_transition = next(
+        transition for transition in reread["transitions"] if transition["id"] == "10"
+    )
+    start_transition["validators"][0]["id"] = "regenerated-validator"
+    start_transition["actions"][0]["id"] = "regenerated-action"
+    payload = {"statuses": [], "workflows": [candidate]}
+    mock_jira_fetcher.get_workflow_snapshot.side_effect = [
+        {"workflow": before, "statuses": []},
+        {"workflow": reread, "statuses": []},
+    ]
+    mock_jira_fetcher.get_workflow_capabilities.return_value = {
+        "systemRules": [
+            {"ruleKey": "system:previous-status-validator"},
+            {"ruleKey": "system:update-field"},
+            {"ruleKey": "system:development-triggers"},
+        ]
+    }
+    mock_jira_fetcher.validate_workflow_update.return_value = {
+        "valid": True,
+        "errors": [],
+    }
+    mock_jira_fetcher.apply_workflow_update.return_value = {"updated": True}
+
+    response = await jira_client.call_tool(
+        "jira_apply_workflow_update",
+        {
+            "workflow_id": "workflow-1",
+            "update_payload": json.dumps(payload),
+            "response_detail": "summary",
+        },
+    )
+
+    content = json.loads(response.content[0].text)
+    assert content["verification"]["verified"] is True
+    assert content["verification"]["substantive_divergence"] == []
+    assert content["verification"]["cosmetic_divergence"]
+
+
+@pytest.mark.anyio
+async def test_apply_fails_closed_on_editor_owned_rule_configuration(
+    jira_client, mock_jira_fetcher
+):
+    """WI-10: JMWE-style editor-owned rule configuration is not guessed."""
+    before = canonical_workflow_graph()
+    candidate = canonical_workflow_graph()
+    candidate["description"] = "Candidate"
+    candidate["transitions"][0]["validators"].append(
+        {
+            "ruleKey": "connect:jmwe-rule",
+            "parameters": {"config": "changed"},
+        }
+    )
+    payload = {"statuses": [], "workflows": [candidate]}
+    mock_jira_fetcher.get_workflow_snapshot.return_value = {
+        "workflow": before,
+        "statuses": [],
+    }
+    mock_jira_fetcher.get_workflow_capabilities.return_value = {
+        "systemRules": [
+            {"ruleKey": "system:previous-status-validator"},
+            {"ruleKey": "system:update-field"},
+            {"ruleKey": "system:development-triggers"},
+        ],
+        "connectRules": [{"ruleKey": "connect:jmwe-rule", "createUrl": "/jmwe/create"}],
+    }
+
+    response = await jira_client.call_tool(
+        "jira_apply_workflow_update",
+        {"workflow_id": "workflow-1", "update_payload": json.dumps(payload)},
+    )
+
+    content = json.loads(response.content[0].text)
+    assert content["write_performed"] is False
+    assert content["error"]["type"] == "unsupported_workflow_rule_configuration"
+    mock_jira_fetcher.validate_workflow_update.assert_not_called()
+    mock_jira_fetcher.apply_workflow_update.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_snapshot_and_history_tools_are_read_only_to_jira(
+    jira_client, mock_jira_fetcher, tmp_path
+):
+    """WI-11: local snapshot and official history reads are exposed safely."""
+    snapshot = {"workflow": canonical_workflow_graph(), "statuses": []}
+    mock_jira_fetcher.get_workflow_snapshot.return_value = snapshot
+    mock_jira_fetcher.list_workflow_versions.return_value = {
+        "values": [{"versionNumber": 17}]
+    }
+    output_path = tmp_path / "workflow.json"
+
+    snapshot_response = await jira_client.call_tool(
+        "jira_snapshot_workflow",
+        {"workflow_id": "workflow-1", "path": str(output_path)},
+    )
+    versions_response = await jira_client.call_tool(
+        "jira_list_workflow_versions", {"workflow_id": "workflow-1"}
+    )
+
+    assert output_path.exists()
+    saved = json.loads(output_path.read_text())
+    assert saved["workflow"]["id"] == "workflow-1"
+    assert json.loads(snapshot_response.content[0].text)["path"] == str(output_path)
+    assert (
+        json.loads(versions_response.content[0].text)["values"][0]["versionNumber"]
+        == 17
+    )
+    mock_jira_fetcher.apply_workflow_update.assert_not_called()
+
+
+def test_diff_response_detail_caps_operations() -> None:
+    """The bounded diff response includes an explicit truncation marker."""
+    from src.mcp_atlassian.servers.jira import _shape_workflow_result
+
+    result = _shape_workflow_result(
+        {
+            "diff": [
+                {"operation": "replace", "path": f"/{index}"} for index in range(101)
+            ],
+            "substantive_divergence": [
+                {"operation": "replace", "path": f"/{index}"} for index in range(101)
+            ],
+            "cosmetic_divergence": [],
+        },
+        "diff",
+    )
+
+    assert len(result["diff"]) == 100
+    assert result["diff_truncation"] == {
+        "truncated": True,
+        "max_items": 100,
+        "substantive_total": 101,
+        "cosmetic_total": 0,
+    }
