@@ -9,6 +9,8 @@ not turn `jira_transition_issue` into an administration operation:
 - `jira_transition_issue` changes one issue's current status.
 - `jira_*workflow*` tools edit the workflow definition: statuses, transitions,
   conditions, validators, actions, triggers, and their rules.
+- `jira_list_statuses`, `jira_get_status`, and `jira_map_statuses` inspect the
+  global status catalog and map exact status IDs to workflow and project usage.
 - Workflow schemes map workflows to projects and issue types.
 - Board settings are a separate Jira Software API surface. They are not a
   workflow scheme and are not inferred from a board's filter.
@@ -41,6 +43,14 @@ Administration write tools require all of the following:
 
 Keep the administration toolsets read-only by default. The final gate is an
 explicit local-server setting; it is not a Jira permission substitute.
+
+Status inventory and mapping are read-only. Use `jira_list_statuses` with
+`include_global_statuses=true` to collect the paginated global catalog, then
+use `jira_map_statuses` to associate each exact status ID with workflow IDs and
+project IDs. Jira returns status IDs as strings; they are commonly numeric
+strings and are not guaranteed to be RFC UUIDs. Workflow usage IDs may use a
+different identifier format. The MCP preserves both exactly and never invents
+or coerces IDs.
 
 ## Safe examples
 
@@ -82,6 +92,14 @@ Use `jira_validate_workflow_update` first. Use
 `jira_apply_workflow_update` only with the exact versioned payload that was
 validated and reviewed.
 
+Inspect the global status map:
+
+```text
+Use jira_list_statuses with include_global_statuses=true.
+Then use jira_map_statuses with the returned status IDs, for example
+status_ids="[\"10000\",\"10001\"]".
+```
+
 For an immediate workflow-scheme change, use
 `jira_validate_workflow_scheme_update` first. Jira does not expose a separate
 server-side validate-only endpoint for the versioned scheme update; this tool
@@ -102,6 +120,7 @@ The implementation uses the documented Jira Cloud REST APIs:
 | Workflow schemes | `POST /rest/api/3/workflowscheme/read`, `GET /rest/api/3/workflowscheme/project`, `POST /rest/api/3/workflowscheme/update` | Read schemes, inspect project associations, update mappings |
 | Required status mappings | `POST /rest/api/3/workflowscheme/update/mappings` | Preflight status migrations before a scheme change |
 | Scheme drafts | `/rest/api/3/workflowscheme/{id}/draft` and `/draft/publish` | Explicit draft lifecycle; publish requires status mappings and is asynchronous |
+| Status inventory and usage | `GET /rest/api/3/statuses/search`, `GET /rest/api/3/status/{idOrName}`, `GET /rest/api/3/statuses`, `GET /rest/api/3/statuses/{statusId}/workflowUsages`, `GET /rest/api/3/statuses/{statusId}/projectUsages` | Read global/project status definitions and map exact status IDs to workflow/project usage |
 | Board settings | Jira Software `/rest/agile/1.0/board/...` | Board read/configuration, feature toggles, and custom properties only |
 | Project setup | `/rest/api/3/project/...` | Project/features/statuses/properties supported by the public API |
 
@@ -127,6 +146,13 @@ Exact requirements vary by endpoint and tenant. In broad terms:
   project administration plus view-workflow permission for project-scoped
   workflows. The recommended classic OAuth scope is
   `manage:jira-configuration`; granular reads use `read:workflow:jira`.
+- Global status search requires the Jira administration permissions documented
+  by the endpoint (`Administer projects` and `Administer Jira`), with classic
+  OAuth `manage:jira-configuration` or granular `read:workflow:jira`. The
+  simpler active-status listing uses the endpoint-specific project/read status
+  permissions. Status usage maps use the status/workflow read authority
+  documented by Jira; a 403 is returned rather than substituted with a private
+  UI request.
 - Workflow validation and updates require project administration permissions
   and the granular `write:workflow:jira` scope. The recommended classic scope
   remains `manage:jira-configuration`.
@@ -147,6 +173,8 @@ required by the endpoint. Never put a token in a prompt, test fixture, commit,
 or documentation example.
 
 See Atlassian's [workflow API reference](https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-workflows/),
+[status API reference](https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-status/),
+[workflow status API reference](https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-workflow-statuses/),
 [workflow scheme API reference](https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-workflow-schemes/),
 [workflow scheme draft API reference](https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-workflow-scheme-drafts/),
 and [Jira Software board API reference](https://developer.atlassian.com/cloud/jira/software/rest/api-group-board/)

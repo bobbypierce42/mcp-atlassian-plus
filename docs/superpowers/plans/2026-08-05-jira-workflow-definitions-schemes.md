@@ -15,13 +15,15 @@ under separate toolsets. Use only official Jira Cloud platform v3 and Jira
 Software Agile endpoints plus the repository's existing auth, error,
 read-only, and tool-filtering paths.
 
-## Current handoff status (2026-08-05)
+## Current handoff status (2026-08-06)
 
 Implementation, unit/mocked-HTTP coverage, credential-gated integration coverage,
 documentation generation, linting, typing, full local test coverage, and review
-hardening are complete. The default integration collection skips because no
-live credentials or disposable Jira fixture were provided. The changes are
-committed locally; nothing has been pushed or published.
+hardening are complete, including the read-only global status inventory and
+workflow/project usage map. The default integration collection skips because no
+live credentials or disposable Jira fixture were provided. The prior workflow
+administration changes are committed locally; the status-inventory extension is
+currently uncommitted in this worktree. Nothing has been pushed or published.
 
 **Tech Stack:** Python 3.10+, `atlassian-python-api`, Pydantic v2, FastMCP, pytest, uv, Ruff, mypy.
 
@@ -436,6 +438,51 @@ committed locally; nothing has been pushed or published.
 - Permission and 404 handling for property reads/deletes.
 - Deterministic board/workflow governance findings.
 - Tool filtering, read-only mode, and the explicit admin-write gate.
+
+### Task 6B: Add the read-only Jira status inventory and usage map
+
+**Files:**
+- Create: `src/mcp_atlassian/jira/status_administration.py`
+- Create: `src/mcp_atlassian/models/jira/status_administration.py`
+- Modify: `src/mcp_atlassian/jira/__init__.py`
+- Modify: `src/mcp_atlassian/models/jira/__init__.py`
+- Modify: `src/mcp_atlassian/servers/jira.py`
+- Modify: `scripts/generate_tool_docs.py`
+- Modify: `docs/guides/jira-administration.mdx`
+- Test: `tests/unit/jira/test_status_administration.py`
+- Test: `tests/unit/models/test_jira_status_administration_models.py`
+- Test: `tests/unit/servers/test_jira_server.py`
+
+**Contract:**
+
+- Keep status inventory and usage mapping read-only under the existing
+  `jira_workflows` toolset; do not change `jira_transition_issue`.
+- Use only the official Cloud endpoints for paginated status search, singular
+  and bulk lookup, workflow usage, and project usage.
+- Preserve status IDs as strings. Jira commonly returns numeric strings, while
+  workflow usage IDs can be UUID-shaped; these identifiers must not be merged
+  or generated.
+- Fail closed on malformed pages, repeated continuation tokens, missing usage
+  IDs, or Data Center requests. Do not convert permission failures into empty
+  maps.
+
+**Test checkpoints:**
+
+- Model round-trip preserves IDs, scope, status category, pagination, and
+  unknown fields.
+- Mocked HTTP tests cover search pagination, lookup quoting, usage cursors,
+  exact payloads, mapping, and malformed responses.
+- Server tests verify read-only registration and string-preserving ID parsing.
+- Optional live coverage remains gated by the existing disposable Jira Cloud
+  administration flags and rereads the returned status map.
+
+- [x] Add lossless status models and Cloud-only status client operations.
+- [x] Register `jira_list_statuses`, `jira_get_status`, and `jira_map_statuses`
+  under the existing read-only `jira_workflows` toolset.
+- [x] Add focused mocked HTTP/model/server tests and credential-gated live
+  inventory/map coverage.
+- [x] Update the administration guide, API boundary spec, generated tool docs,
+  and repository tool-count metadata.
 
 ### Task 7: Add generated tool documentation and safe Jira/Claude Desktop guidance
 

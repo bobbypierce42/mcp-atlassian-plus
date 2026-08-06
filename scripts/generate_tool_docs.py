@@ -65,6 +65,9 @@ CATEGORY_TOOLS: dict[str, list[str]] = {
     "jira-workflows": [
         "jira_list_workflows",
         "jira_get_workflow",
+        "jira_list_statuses",
+        "jira_get_status",
+        "jira_map_statuses",
         "jira_get_workflow_capabilities",
         "jira_preview_workflow",
         "jira_export_workflow",

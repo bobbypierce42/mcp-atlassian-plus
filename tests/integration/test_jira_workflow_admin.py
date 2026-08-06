@@ -69,6 +69,25 @@ class TestJiraWorkflowAdministrationLive:
         schemes = jira_client.read_workflow_schemes(project_ids=[project_id])
         assert isinstance(schemes, list)
 
+    def test_status_inventory_and_usage_mapping(self, jira_client: JiraFetcher) -> None:
+        """The gated Cloud fixture must expose exact status and usage IDs."""
+        inventory = jira_client.list_statuses(
+            include_global_statuses=True, max_results=50
+        )
+        statuses = inventory.get("values")
+        assert isinstance(statuses, list) and statuses
+        status_id = statuses[0].get("id")
+        assert isinstance(status_id, str) and status_id
+
+        status_map = jira_client.map_statuses(
+            status_ids=[status_id],
+            max_results=50,
+            include_project_usages=True,
+        )
+        assert status_map["status_ids"] == [status_id]
+        assert status_id in status_map["workflows_by_status"]
+        assert status_id in status_map["projects_by_status"]
+
     def test_validate_and_optionally_round_trip_description(
         self, jira_client: JiraFetcher, target_ids: tuple[str, str]
     ) -> None:

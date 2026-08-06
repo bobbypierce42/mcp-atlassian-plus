@@ -527,6 +527,7 @@ def test_jira_mcp(mock_jira_fetcher, mock_base_jira_config):
         get_service_desk_queues,
         get_sprint_issues,
         get_sprints_from_board,
+        get_status,
         get_transitions,
         get_user_profile,
         get_workflow,
@@ -539,7 +540,9 @@ def test_jira_mcp(mock_jira_fetcher, mock_base_jira_config):
         inspect_agile_governance,
         link_to_epic,
         list_board_settings,
+        list_statuses,
         list_workflows,
+        map_statuses,
         move_issue,
         move_issues_to_backlog,
         preview_workflow,
@@ -620,6 +623,9 @@ def test_jira_mcp(mock_jira_fetcher, mock_base_jira_config):
     jira_sub_mcp.add_tool(get_sprint_issues)
     jira_sub_mcp.add_tool(inspect_agile_governance)
     jira_sub_mcp.add_tool(get_workflow)
+    jira_sub_mcp.add_tool(list_statuses)
+    jira_sub_mcp.add_tool(get_status)
+    jira_sub_mcp.add_tool(map_statuses)
     jira_sub_mcp.add_tool(get_workflow_capabilities)
     jira_sub_mcp.add_tool(preview_workflow)
     jira_sub_mcp.add_tool(get_workflow_scheme_draft)
@@ -808,6 +814,84 @@ def _workflow_graph(description: str = "Original") -> dict[str, Any]:
 def _workflow_snapshot(graph: dict[str, Any]) -> dict[str, Any]:
     """Return the complete workflow read snapshot used by server tests."""
     return {"workflow": graph, "statuses": []}
+
+
+@pytest.mark.anyio
+async def test_list_statuses_returns_lossless_inventory(jira_client, mock_jira_fetcher):
+    """Status inventory is exposed as a read-only workflow-administration tool."""
+    inventory = {
+        "values": [
+            {
+                "id": "10000",
+                "name": "In Progress",
+                "scope": {"type": "GLOBAL"},
+                "statusCategory": "IN_PROGRESS",
+            }
+        ],
+        "isLast": True,
+    }
+    mock_jira_fetcher.list_statuses.return_value = inventory
+
+    response = await jira_client.call_tool(
+        "jira_list_statuses",
+        {"include_global_statuses": True, "max_results": 50},
+    )
+
+    assert json.loads(response.content[0].text) == inventory
+    mock_jira_fetcher.list_statuses.assert_called_once_with(
+        project_id=None,
+        include_global_statuses=True,
+        search_string=None,
+        status_category=None,
+        start_at=0,
+        max_results=50,
+    )
+
+
+@pytest.mark.anyio
+async def test_get_status_uses_exact_status_identifier(jira_client, mock_jira_fetcher):
+    """A singular status lookup keeps the supplied ID or name unmodified."""
+    status = {"id": "10000", "name": "In Progress"}
+    mock_jira_fetcher.get_status.return_value = status
+
+    response = await jira_client.call_tool(
+        "jira_get_status", {"status_id_or_name": "10000"}
+    )
+
+    assert json.loads(response.content[0].text) == status
+    mock_jira_fetcher.get_status.assert_called_once_with("10000")
+
+
+@pytest.mark.anyio
+async def test_map_statuses_parses_ids_without_coercing_them(
+    jira_client, mock_jira_fetcher
+):
+    """Status IDs are passed through as strings to preserve Jira's identifiers."""
+    status_map = {
+        "status_ids": ["10000", "10001"],
+        "workflows_by_status": {"10000": ["workflow-1"], "10001": []},
+        "projects_by_status": {"10000": ["100"], "10001": []},
+    }
+    mock_jira_fetcher.map_statuses.return_value = status_map
+
+    response = await jira_client.call_tool(
+        "jira_map_statuses",
+        {
+            "status_ids": '["10000", "10001"]',
+            "include_project_usages": True,
+        },
+    )
+
+    assert json.loads(response.content[0].text) == status_map
+    mock_jira_fetcher.map_statuses.assert_called_once_with(
+        status_ids=["10000", "10001"],
+        project_id=None,
+        include_global_statuses=True,
+        search_string=None,
+        status_category=None,
+        max_results=50,
+        include_project_usages=True,
+    )
 
 
 @pytest.mark.anyio
