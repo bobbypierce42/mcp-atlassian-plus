@@ -99,6 +99,25 @@ class TestRedirectUriParsing:
         assert hostname == expected_hostname
         assert port == expected_port
 
+    @pytest.mark.parametrize(
+        "redirect_uri",
+        [
+            "not-a-url",
+            "/callback",
+            "urn:ietf:wg:oauth:2.0:oob",
+        ],
+    )
+    def test_parse_redirect_uri_without_hostname_raises(self, redirect_uri):
+        """A redirect URI with no parseable hostname must fail loudly.
+
+        Silently returning ``None`` here previously let ``run_oauth_flow``
+        skip starting the local callback server without any indication why,
+        so the flow would open a browser and then hang until the 300s
+        callback-wait timeout with a misleading "timed out" error.
+        """
+        with pytest.raises(ValueError, match="no parseable hostname"):
+            parse_redirect_uri(redirect_uri)
+
 
 class TestOAuthFlow:
     """Tests for OAuth flow orchestration."""
