@@ -275,7 +275,7 @@ class TestToolsetTagCompleteness:
 
     def test_jira_tool_count(self, jira_tools):
         """Verify expected number of Jira tools."""
-        assert len(jira_tools) == 105, f"Expected 105 Jira tools, got {len(jira_tools)}"
+        assert len(jira_tools) == 109, f"Expected 109 Jira tools, got {len(jira_tools)}"
 
     def test_status_inventory_tools_are_workflow_reads(self, jira_tools):
         """Status inventory tools stay in the read-only workflow toolset."""

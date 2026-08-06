@@ -97,6 +97,43 @@ Retrieve Jira's supported workflow rule capabilities.
 
 ---
 
+### Get Workflow Rule Schemas
+
+Return parameter names, types, cardinality, and allowed values for native rules.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `rule_keys` | `string` | No | Optional comma-separated string, JSON array, or list of native rule keys. When omitted, return all documented schemas. |
+
+---
+
+### List Workflow Versions
+
+List retained Jira workflow versions; Jira history is time-limited.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `workflow_id` | `string` | Yes | Workflow entity ID. |
+
+---
+
+### Get Workflow Version
+
+Read one retained workflow version from Jira's official history API.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `workflow_id` | `string` | Yes | Workflow entity ID. |
+| `version` | `integer` | Yes | Retained workflow version number. |
+
+---
+
 ### Preview Workflow
 
 Preview a project's workflows without applying a workflow change.
@@ -122,6 +159,19 @@ Export a complete normalized workflow/status snapshot with a stable hash.
 
 ---
 
+### Snapshot Workflow
+
+Save a normalized workflow snapshot locally without changing Jira.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `workflow_id` | `string` | Yes | Workflow entity ID. |
+| `path` | `string` | Yes | Local JSON path where the normalized snapshot is saved. |
+
+---
+
 ### Diff Workflow Definition
 
 Produce a deterministic diff without validating or applying a change.
@@ -132,6 +182,7 @@ Produce a deterministic diff without validating or applying a change.
 |-----------|------|----------|-------------|
 | `workflow_id` | `string` | Yes | Workflow entity ID. |
 | `candidate_workflow` | `string` | Yes | Complete candidate workflow graph as a JSON object string. |
+| `response_detail` | `string` | No | Response size: summary, bounded diff, or full. |
 
 ---
 
@@ -143,8 +194,9 @@ Validate a workflow update with Jira without applying it.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `update_payload` | `string` | Yes | Official WorkflowUpdateRequest JSON object string. For graph-only edits that reuse existing statuses, omit top-level statuses or set it to []; include name, statusCategory, and statusReference only for actual status edits. |
+| `update_payload` | `string` | Yes | Official WorkflowUpdateRequest JSON object string. For graph-only edits that reuse existing statuses, omit top-level statuses or set it to []; an entry with id references an existing status, so name, statusCategory, and description are optional. Numeric statusReference values are valid. Accept statusCategory as TODO\|IN_PROGRESS\|DONE or new\|indeterminate\|done. |
 | `validation_levels` | `string` | No | Comma-separated validation levels; defaults to ERROR,WARNING. |
+| `response_detail` | `string` | No | Response size: summary, bounded diff, or full. |
 
 ---
 
@@ -159,7 +211,8 @@ Validate, apply, reread, and verify one workflow update.
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `workflow_id` | `string` | Yes | Exactly one workflow entity ID. |
-| `update_payload` | `string` | Yes | Official WorkflowUpdateRequest JSON object string. For graph-only edits that reuse existing statuses, omit top-level statuses or set it to []; include name, statusCategory, and statusReference only for actual status edits. |
+| `update_payload` | `string` | Yes | Official WorkflowUpdateRequest JSON object string. For graph-only edits that reuse existing statuses, omit top-level statuses or set it to []; an entry with id references an existing status, so name, statusCategory, and description are optional. Numeric statusReference values are valid. Accept statusCategory as TODO\|IN_PROGRESS\|DONE or new\|indeterminate\|done. |
 | `validation_levels` | `string` | No | Comma-separated validation levels; defaults to ERROR,WARNING. |
+| `response_detail` | `string` | No | Response size: summary, bounded diff, or full. |
 
 ---

@@ -69,10 +69,11 @@ def _sanitize_schema_for_compatibility(tool: MCPTool) -> MCPTool:
     Vertex AI / Google ADK rejecting ``anyOf`` alongside ``default`` or
     ``description`` fields (issues #640, #733).
 
-    The transform is intentionally conservative — it only flattens nullable
-    unions with exactly one non-null branch so that complex multi-type schemas
-    are left untouched. FastMCP/Pydantic can emit nested nullable unions on
-    Python 3.10, so nullable branches are resolved recursively.
+    The transform is intentionally conservative. It flattens nullable unions
+    with exactly one non-null branch, plus the explicit string-or-array input
+    form used by administration filters. Complex multi-type schemas are left
+    untouched. FastMCP/Pydantic can emit nested nullable unions on Python 3.10,
+    so nullable branches are resolved recursively.
 
     Note: Only top-level ``properties`` are processed.  Nested schemas
     (e.g. ``items`` of arrays or ``properties`` of sub-objects) are not
@@ -98,9 +99,25 @@ def _sanitize_schema_for_compatibility(tool: MCPTool) -> MCPTool:
         if not any_of or not isinstance(any_of, list):
             return None
 
-        # Only flatten nullable unions with exactly one non-null branch.
         non_null = [v for v in any_of if v != {"type": "null"}]
         null_present = any(v == {"type": "null"} for v in any_of)
+
+        # The administration filters accept the canonical comma-separated
+        # string as well as a repeated/list-valued form. Keep the advertised
+        # schema compatible with clients that require a scalar type while
+        # retaining the accepted input types as a vendor extension.
+        if (
+            null_present
+            and {value.get("type") for value in non_null if isinstance(value, dict)}
+            == {"string", "array"}
+            and len(non_null) == 2
+        ):
+            return {
+                "type": "string",
+                "x-accepted-types": ["string", "array"],
+            }
+
+        # Only flatten nullable unions with exactly one non-null branch.
         if not null_present or len(non_null) != 1 or not isinstance(non_null[0], dict):
             return None
 

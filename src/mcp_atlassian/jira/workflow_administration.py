@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-from typing import Any, NoReturn
+from copy import deepcopy
+from typing import Any, NoReturn, cast
 from urllib.parse import parse_qs, urlparse
 
 from mcp_atlassian.models.jira import (
@@ -14,6 +15,7 @@ from mcp_atlassian.models.jira import (
 )
 
 from .client import JiraClient
+from .workflow_rule_schemas import workflow_rule_schemas
 
 
 class WorkflowAdministrationMixin(JiraClient):
@@ -138,7 +140,7 @@ class WorkflowAdministrationMixin(JiraClient):
         response = self.read_workflow_response(
             workflow_ids=workflow_ids, workflow_names=workflow_names
         )
-        return response["workflows"]
+        return cast(list[dict[str, Any]], response["workflows"])
 
     def read_workflow_response(
         self,
@@ -163,7 +165,7 @@ class WorkflowAdministrationMixin(JiraClient):
         result = model.to_simplified_dict()
         if not result["workflows"]:
             raise ValueError("Jira workflow bulk-get response contains no workflows")
-        return result
+        return cast(dict[str, Any], result)
 
     def get_workflow(
         self,
@@ -223,7 +225,48 @@ class WorkflowAdministrationMixin(JiraClient):
         response = self._get_api3("workflows/capabilities", params or None)
         if not isinstance(response, dict):
             raise ValueError("Jira workflow capabilities response must be an object")
-        return JiraWorkflowCapabilities.from_api_response(response).to_simplified_dict()
+        capabilities = JiraWorkflowCapabilities.from_api_response(
+            response
+        ).to_simplified_dict()
+        return annotate_workflow_capabilities(capabilities)
+
+    def get_workflow_rule_schemas(
+        self, *, rule_keys: list[str] | None = None
+    ) -> dict[str, Any]:
+        """Return documented native rule parameter schemas without probing Jira."""
+        self._require_workflow_cloud()
+        return workflow_rule_schemas(rule_keys)
+
+    def list_workflow_versions(self, workflow_id: str) -> dict[str, Any]:
+        """List workflow versions retained by Jira's official history API."""
+        self._require_workflow_cloud()
+        if not workflow_id.strip():
+            raise ValueError("workflow_id is required")
+        response = self._post_api3("workflow/history/list", {"workflowId": workflow_id})
+        if not isinstance(response, dict):
+            raise ValueError("Jira workflow history response must be an object")
+        return response
+
+    def get_workflow_version(self, workflow_id: str, version: int) -> dict[str, Any]:
+        """Read one retained workflow version from Jira's history API."""
+        self._require_workflow_cloud()
+        if not workflow_id.strip():
+            raise ValueError("workflow_id is required")
+        if version < 1:
+            raise ValueError("version must be positive")
+        response = self._post_api3(
+            "workflow/history", {"workflowId": workflow_id, "version": version}
+        )
+        if not isinstance(response, dict):
+            raise ValueError("Jira workflow history response must be an object")
+        return response
+
+    def restore_workflow_version(self, workflow_id: str, version: int) -> None:
+        """Reject restore because Jira exposes no public restore endpoint."""
+        del workflow_id, version
+        raise ValueError(
+            "Workflow version restore is not supported by Jira's public API"
+        )
 
     def preview_workflow(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Preview workflows for a project without applying any change."""
@@ -243,6 +286,7 @@ class WorkflowAdministrationMixin(JiraClient):
         validation_levels: list[str] | None = None,
     ) -> dict[str, Any]:
         """Validate a workflow update without applying it."""
+        payload = normalize_workflow_update_payload(payload)
         self._require_update_payload(payload)
         levels = validation_levels or ["ERROR", "WARNING"]
         envelope = {
@@ -252,17 +296,22 @@ class WorkflowAdministrationMixin(JiraClient):
         response = self._post_api3("workflows/update/validation", envelope)
         if not isinstance(response, dict):
             raise ValueError("Jira workflow validation response must be an object")
-        return JiraWorkflowValidationResult.from_api_response(
-            response
-        ).to_simplified_dict()
+        return cast(
+            dict[str, Any],
+            JiraWorkflowValidationResult.from_api_response(
+                response
+            ).to_simplified_dict(),
+        )
 
     def apply_workflow_update(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Apply a prevalidated workflow update through Jira Cloud."""
+        payload = normalize_workflow_update_payload(payload)
         self._require_update_payload(payload)
         response = self._post_api3_with_metadata("workflows/update", payload)
-        return JiraWorkflowUpdateResponse.from_api_response(
-            response
-        ).to_simplified_dict()
+        return cast(
+            dict[str, Any],
+            JiraWorkflowUpdateResponse.from_api_response(response).to_simplified_dict(),
+        )
 
     def _require_workflow_cloud(self) -> None:
         """Reject workflow administration on unsupported Jira deployments."""
@@ -304,16 +353,34 @@ def _validate_workflow_status_update(status: Any, index: int) -> None:
     """Validate one official WorkflowStatusUpdate entry."""
     if not isinstance(status, dict):
         _raise_value_error(f"statuses/{index} must be a JSON object")
-    _require_nonempty_string(status, "name", f"statuses/{index}")
+    path = f"statuses/{index}"
+    has_id = "id" in status
+    if has_id:
+        _require_nonempty_identifier(status, "id", path)
+    else:
+        _require_nonempty_string(status, "name", path)
     status_category = status.get("statusCategory")
-    if status_category not in {"TODO", "IN_PROGRESS", "DONE"}:
+    allowed_categories = {
+        "TODO",
+        "IN_PROGRESS",
+        "DONE",
+        "new",
+        "indeterminate",
+        "done",
+    }
+    if status_category not in allowed_categories and (
+        not has_id or status_category is not None
+    ):
         _raise_value_error(
             f"statuses/{index}/statusCategory must be TODO, IN_PROGRESS, or DONE"
         )
-    _require_nonempty_string(status, "statusReference", f"statuses/{index}")
-    for key in ("id", "description"):
+    if "statusReference" in status:
+        _require_nonempty_identifier(status, "statusReference", path)
+    elif not has_id:
+        _raise_value_error(f"{path}/statusReference must be a non-empty string")
+    for key in ("name", "description"):
         if key in status and not isinstance(status[key], str):
-            _raise_value_error(f"statuses/{index}/{key} must be a string")
+            _raise_value_error(f"{path}/{key} must be a string")
 
 
 def _validate_workflow_update(workflow: Any, index: int) -> None:
@@ -464,6 +531,17 @@ def _require_nonempty_string(value: dict[str, Any], key: str, path: str) -> None
         _raise_value_error(f"{path}/{key} must be a non-empty string")
 
 
+def _require_nonempty_identifier(value: dict[str, Any], key: str, path: str) -> None:
+    """Require a non-empty string or numeric Jira identifier."""
+    property_value = value.get(key)
+    if (
+        property_value is None
+        or isinstance(property_value, bool)
+        or not str(property_value).strip()
+    ):
+        _raise_value_error(f"{path}/{key} must be a non-empty string")
+
+
 def _raise_value_error(message: str) -> NoReturn:
     """Raise a value error from a dynamically constructed validation message."""
     raise ValueError(message)
@@ -476,6 +554,7 @@ def validate_workflow_update_payload(payload: Any) -> None:
     capabilities or performs any write. It intentionally validates shape, not
     whether a rule key is available in a particular Jira tenant.
     """
+    payload = normalize_workflow_update_payload(payload)
     if not isinstance(payload, dict):
         raise ValueError("Workflow update payload must be a JSON object")
     missing = {"workflows"} - payload.keys()
@@ -496,3 +575,71 @@ def validate_workflow_update_payload(payload: Any) -> None:
         _validate_workflow_status_update(status, status_index)
     for workflow_index, workflow in enumerate(workflows):
         _validate_workflow_update(workflow, workflow_index)
+
+
+def annotate_workflow_capabilities(capabilities: dict[str, Any]) -> dict[str, Any]:
+    """Annotate rule entries with the public API configurability boundary."""
+    annotated = deepcopy(capabilities)
+    for collection_name in ("systemRules", "connectRules", "forgeRules"):
+        entries = annotated.get(collection_name)
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            entry["configurable_via_api"] = not bool(entry.get("createUrl"))
+    return annotated
+
+
+def normalize_workflow_update_payload(payload: Any) -> dict[str, Any]:
+    """Normalize status categories and identifiers before Jira validation.
+
+    Existing status entries carrying ``id`` are references. Their optional
+    descriptive fields are deliberately not synthesized into the outbound
+    payload because doing so turns a reference into a global-status edit.
+    """
+    if not isinstance(payload, dict):
+        raise ValueError("Workflow update payload must be a JSON object")
+    normalized = deepcopy(payload)
+    statuses = normalized.get("statuses")
+    if isinstance(statuses, list):
+        for status in statuses:
+            if not isinstance(status, dict):
+                continue
+            if "statusCategory" in status and isinstance(status["statusCategory"], str):
+                status["statusCategory"] = {
+                    "new": "TODO",
+                    "indeterminate": "IN_PROGRESS",
+                    "done": "DONE",
+                }.get(status["statusCategory"], status["statusCategory"])
+            if "id" in status and "statusReference" not in status:
+                status["statusReference"] = str(status["id"])
+
+    workflows = normalized.get("workflows")
+    if isinstance(workflows, list):
+        for workflow in workflows:
+            if not isinstance(workflow, dict):
+                continue
+            graph_statuses = workflow.get("statuses")
+            if isinstance(graph_statuses, list):
+                for status in graph_statuses:
+                    if isinstance(status, dict) and "statusReference" in status:
+                        status["statusReference"] = str(status["statusReference"])
+            transitions = workflow.get("transitions")
+            if not isinstance(transitions, list):
+                continue
+            for transition in transitions:
+                if not isinstance(transition, dict):
+                    continue
+                for key in ("toStatusReference",):
+                    if key in transition:
+                        transition[key] = str(transition[key])
+                links = transition.get("links")
+                if isinstance(links, list):
+                    for link in links:
+                        if not isinstance(link, dict):
+                            continue
+                        for key in ("fromStatusReference", "toStatusReference"):
+                            if key in link:
+                                link[key] = str(link[key])
+    return normalized
