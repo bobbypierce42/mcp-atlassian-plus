@@ -169,6 +169,24 @@ def test_update_workflow_scheme_uses_immediate_scheme_endpoint(
     )
 
 
+def test_update_workflow_scheme_rejects_non_object_response(
+    scheme_mixin: WorkflowSchemeAdministrationMixin,
+) -> None:
+    """Scheme updates must fail with a clear error on malformed responses."""
+    scheme_mixin._post_api3_with_metadata = MagicMock(return_value=[])
+
+    with pytest.raises(ValueError, match="response must be an object"):
+        scheme_mixin.update_workflow_scheme(
+            {
+                "id": "scheme-1",
+                "name": "Delivery scheme",
+                "description": "Maps delivery issue types.",
+                "version": {"id": "scheme-version-1", "versionNumber": 2},
+                "workflowsForIssueTypes": [],
+            }
+        )
+
+
 def test_create_and_publish_draft_use_separate_operations(
     scheme_mixin: WorkflowSchemeAdministrationMixin,
 ) -> None:
@@ -216,6 +234,16 @@ def test_publish_draft_validation_only_uses_official_query_parameter(
         params={"validateOnly": True},
         advanced_mode=True,
     )
+
+
+def test_publish_draft_rejects_non_object_response(
+    scheme_mixin: WorkflowSchemeAdministrationMixin,
+) -> None:
+    """Draft publication must fail with a clear error on malformed responses."""
+    scheme_mixin._post_api3_with_metadata = MagicMock(return_value=[])
+
+    with pytest.raises(ValueError, match="response must be an object"):
+        scheme_mixin.publish_workflow_scheme_draft("scheme-1", {"statusMappings": []})
 
 
 def test_bodyless_scheme_update_is_a_successful_structured_response(

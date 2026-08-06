@@ -165,6 +165,13 @@ def check_admin_write_access(func: F) -> F:
             else lifespan_context
         )  # type: ignore
 
+        if getattr(app_lifespan_ctx, "read_only", False):
+            logger.warning(
+                "Attempted to call administrative write tool '%s' in read-only mode.",
+                tool_name,
+            )
+            raise ValueError(f"Cannot {tool_name.replace('_', ' ')} in read-only mode.")
+
         if not getattr(app_lifespan_ctx, "admin_write_enabled", False):
             logger.warning(
                 "Attempted to call administrative write tool '%s' without "

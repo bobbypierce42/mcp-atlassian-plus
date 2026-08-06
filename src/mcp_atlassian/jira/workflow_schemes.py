@@ -115,7 +115,10 @@ class WorkflowSchemeAdministrationMixin(JiraClient):
     def update_workflow_scheme(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Apply a versioned, immediate Cloud workflow-scheme update."""
         self._require_scheme_update_payload(payload)
-        return self._post_api3_with_metadata("workflowscheme/update", payload)
+        response = self._post_api3_with_metadata("workflowscheme/update", payload)
+        if not isinstance(response, dict):
+            raise ValueError("Jira workflow scheme update response must be an object")
+        return response
 
     def get_required_workflow_scheme_mappings(
         self, payload: dict[str, Any]
@@ -223,6 +226,10 @@ class WorkflowSchemeAdministrationMixin(JiraClient):
             mapping_options,
             params=params,
         )
+        if not isinstance(response, dict):
+            raise ValueError(
+                "Jira workflow scheme draft publish response must be an object"
+            )
         if validate_only:
             response["validateOnly"] = True
         return response

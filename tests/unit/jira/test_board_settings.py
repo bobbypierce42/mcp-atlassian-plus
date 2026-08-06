@@ -124,6 +124,26 @@ def test_board_property_write_rejects_null_or_oversized_values(
     board_mixin.jira.put.assert_not_called()
 
 
+def test_board_property_write_rejects_non_serializable_values(
+    board_mixin: BoardSettingsMixin,
+) -> None:
+    """Property serialization failures must be reported as validation errors."""
+    with pytest.raises(ValueError, match="JSON serializable"):
+        board_mixin.set_board_property(100, "admin.snapshot", object())
+
+    board_mixin.jira.put.assert_not_called()
+
+
+def test_full_board_projects_reject_pagination_arguments(
+    board_mixin: BoardSettingsMixin,
+) -> None:
+    """The full projects endpoint does not accept pagination parameters."""
+    with pytest.raises(ValueError, match="does not support"):
+        board_mixin.get_board_projects(100, full=True, start_at=1)
+
+    board_mixin.jira.get.assert_not_called()
+
+
 def test_board_settings_reject_data_center(board_mixin: BoardSettingsMixin) -> None:
     """The Cloud Agile endpoint must not silently become a DC fallback."""
     board_mixin.config.is_cloud = False

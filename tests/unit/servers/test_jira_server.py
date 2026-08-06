@@ -979,6 +979,57 @@ async def test_apply_workflow_update_validates_applies_and_verifies(
 
 
 @pytest.mark.anyio
+async def test_apply_workflow_update_offloads_blocking_jira_calls(
+    jira_client, mock_jira_fetcher, monkeypatch
+):
+    """Workflow administration must not execute blocking client calls on the loop."""
+    before = _workflow_graph()
+    after = _workflow_graph("Candidate")
+    payload = {"statuses": [], "workflows": [after]}
+    mock_jira_fetcher.get_workflow_snapshot.side_effect = [
+        _workflow_snapshot(before),
+        _workflow_snapshot(after),
+    ]
+    mock_jira_fetcher.get_workflow_capabilities.return_value = {
+        "systemRules": [
+            {"ruleKey": "future:condition"},
+            {"ruleKey": "future:validator"},
+            {"ruleKey": "future:action"},
+            {"ruleKey": "future:trigger"},
+        ]
+    }
+    mock_jira_fetcher.validate_workflow_update.return_value = {
+        "valid": True,
+        "errors": [],
+    }
+    mock_jira_fetcher.apply_workflow_update.return_value = {"updated": True}
+    offloaded: list[str] = []
+
+    async def fake_run_jira_fetcher_call(func, /, *args, **kwargs):
+        offloaded.append(getattr(func, "__name__", func._mock_name))
+        return func(*args, **kwargs)
+
+    monkeypatch.setattr(
+        "src.mcp_atlassian.servers.jira.run_jira_fetcher_call",
+        fake_run_jira_fetcher_call,
+    )
+
+    response = await jira_client.call_tool(
+        "jira_apply_workflow_update",
+        {"workflow_id": "workflow-1", "update_payload": json.dumps(payload)},
+    )
+
+    assert json.loads(response.content[0].text)["verification"]["verified"] is True
+    assert offloaded == [
+        "get_workflow_snapshot",
+        "get_workflow_capabilities",
+        "validate_workflow_update",
+        "apply_workflow_update",
+        "get_workflow_snapshot",
+    ]
+
+
+@pytest.mark.anyio
 async def test_apply_workflow_update_rejects_stale_version_without_write(
     jira_client, mock_jira_fetcher
 ):
@@ -1394,6 +1445,19 @@ async def test_assign_workflow_scheme_to_project_noop_makes_no_write(
     assert content["write_performed"] is False
     assert content["verification"]["reason"] == "no_op"
     mock_jira_fetcher.assign_workflow_scheme_to_project.assert_not_called()
+
+
+def test_workflow_scheme_project_ids_must_be_a_list() -> None:
+    """Malformed association project IDs must not crash mapping inspection."""
+    from src.mcp_atlassian.servers.jira import _workflow_scheme_id_for_project
+
+    assert (
+        _workflow_scheme_id_for_project(
+            {"values": [{"projectIds": 10000, "workflowScheme": {"id": "scheme-1"}}]},
+            "10000",
+        )
+        is None
+    )
 
 
 @pytest.mark.anyio

@@ -88,7 +88,7 @@ def _workflow_update_payload() -> dict:
 def test_list_workflows_follows_next_page_token(
     workflow_mixin: WorkflowAdministrationMixin,
 ) -> None:
-    """Workflow search should combine Cloud pages without dropping values."""
+    """Workflow search should honor the requested result cap across pages."""
     workflow_mixin.jira.get.side_effect = [
         {
             "values": [{"id": "workflow-1"}],
@@ -97,7 +97,12 @@ def test_list_workflows_follows_next_page_token(
         },
         {
             "values": [{"id": "workflow-2"}],
-            "statuses": [{"id": "10000", "name": "To Do"}],
+            "statuses": [{"id": "10000", "name": "Renamed To Do"}],
+            "nextPage": "https://test.atlassian.net/rest/api/3/workflows/search?startAt=2&maxResults=2",
+        },
+        {
+            "values": [{"id": "workflow-3"}],
+            "statuses": [{"id": "10001", "name": "Done"}],
             "isLast": True,
         },
     ]
@@ -333,6 +338,24 @@ def test_update_validation_accepts_condition_groups_and_rule_keys(
     transition["triggers"] = [
         {"ruleKey": "system:trigger-webhook", "parameters": {"webhookId": "1"}}
     ]
+    workflow_mixin.jira.post.return_value = {"errors": []}
+
+    result = workflow_mixin.validate_workflow_update(payload)
+
+    assert result == {"errors": []}
+
+
+def test_update_validation_accepts_optional_status_and_rule_collections(
+    workflow_mixin: WorkflowAdministrationMixin,
+) -> None:
+    """Official update payloads may omit optional empty collections."""
+    payload = _workflow_update_payload()
+    status = payload["workflows"][0]["statuses"][0]
+    status.pop("properties")
+    transition = payload["workflows"][0]["transitions"][0]
+    transition.pop("actions")
+    transition.pop("triggers")
+    transition.pop("validators")
     workflow_mixin.jira.post.return_value = {"errors": []}
 
     result = workflow_mixin.validate_workflow_update(payload)

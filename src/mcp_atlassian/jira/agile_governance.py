@@ -105,12 +105,15 @@ def evaluate_board_governance(
         )
 
     if workflow is not None:
-        workflow_statuses = {
-            str(status.get("statusReference", status.get("id")))
-            for status in workflow.get("statuses", [])
-            if isinstance(status, dict)
-            and status.get("statusReference", status.get("id")) is not None
-        }
+        workflow_statuses: set[str] = set()
+        for status in workflow.get("statuses", []):
+            if not isinstance(status, dict):
+                continue
+            status_reference = status.get("statusReference")
+            if status_reference is None:
+                status_reference = status.get("id")
+            if status_reference is not None:
+                workflow_statuses.add(str(status_reference))
         for status_id in sorted(workflow_statuses - set(mapped_statuses)):
             findings.append(
                 {
