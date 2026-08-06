@@ -212,6 +212,22 @@ def test_create_and_publish_draft_use_separate_operations(
     ]
 
 
+def test_scheme_and_task_path_segments_are_encoded(
+    scheme_mixin: WorkflowSchemeAdministrationMixin,
+) -> None:
+    """Caller-supplied identifiers must remain one URL path segment."""
+    scheme_mixin.jira.post.return_value = {"draft": True}
+    scheme_mixin.jira.get.return_value = {"status": "COMPLETE"}
+
+    scheme_mixin.create_workflow_scheme_draft("scheme/one")
+    scheme_mixin.get_task("task/one")
+
+    assert scheme_mixin.jira.post.call_args.args[0].endswith(
+        "/workflowscheme/scheme%2Fone/createdraft"
+    )
+    assert scheme_mixin.jira.get.call_args.args[0].endswith("/task/task%2Fone")
+
+
 def test_publish_draft_validation_only_uses_official_query_parameter(
     scheme_mixin: WorkflowSchemeAdministrationMixin,
 ) -> None:

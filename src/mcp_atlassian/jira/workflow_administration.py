@@ -105,6 +105,8 @@ class WorkflowAdministrationMixin(JiraClient):
                 response.pop("nextPage", None)
                 break
             if not isinstance(next_page, str) or not next_page:
+                response["isLast"] = True
+                response.pop("nextPage", None)
                 break
             if next_page in seen_tokens:
                 raise ValueError("Jira workflow search returned a repeated next page")
@@ -120,8 +122,6 @@ class WorkflowAdministrationMixin(JiraClient):
             raise ValueError("Jira workflow search returned no pages")
         response["values"] = values
         response["statuses"] = statuses
-        if "nextPage" not in response:
-            response["isLast"] = True
         return response
 
     def get_workflows(

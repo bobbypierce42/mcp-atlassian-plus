@@ -70,6 +70,17 @@ def test_governance_falls_back_to_status_id_when_reference_is_null() -> None:
     )
 
 
+def test_governance_treats_malformed_workflow_collections_as_empty() -> None:
+    """Malformed optional workflow collections must not crash governance checks."""
+    configuration = {"columnConfig": {"columns": []}}
+    workflow = {"statuses": None, "transitions": None}
+
+    result = evaluate_board_governance(configuration, workflow)
+
+    assert result["overall"] == "fail"
+    assert any(finding["code"] == "no_board_columns" for finding in result["findings"])
+
+
 def test_healthy_configuration_has_no_error_findings() -> None:
     """A coherent board/workflow pair should pass the read-only checks."""
     configuration = {

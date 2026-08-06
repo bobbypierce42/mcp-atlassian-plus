@@ -58,6 +58,10 @@ class JiraWorkflowReadResponse(_LosslessWorkflowModel):
     statuses: list[dict[str, Any]] = Field(default_factory=list)
     workflows: list[dict[str, Any]] = Field(default_factory=list)
 
+    def to_simplified_dict(self) -> dict[str, Any]:
+        """Return the complete workflow envelope, including empty collections."""
+        return self.model_dump(mode="json", by_alias=True, exclude_none=False)
+
     @classmethod
     def from_api_response(
         cls, data: dict[str, Any], **kwargs: Any

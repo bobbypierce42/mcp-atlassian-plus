@@ -282,13 +282,12 @@ def _diff_candidate_values(
                     "value": candidate[index],
                 }
             )
-        if len(current) > len(candidate):
+        for index in range(shared_length, len(current)):
             changes.append(
                 {
-                    "operation": "replace",
-                    "path": path or "/",
-                    "before": current,
-                    "after": candidate,
+                    "operation": "remove",
+                    "path": f"{path}/{index}",
+                    "value": current[index],
                 }
             )
         return

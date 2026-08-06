@@ -48,7 +48,13 @@ def test_transition_and_rule_order_is_preserved() -> None:
     """Graph list order must remain meaningful in normalized output."""
     payload = {
         "transitions": [
-            {"id": "10", "validators": [{"ruleKey": "first"}]},
+            {
+                "id": "10",
+                "validators": [
+                    {"ruleKey": "first"},
+                    {"ruleKey": "second"},
+                ],
+            },
             {"id": "11", "validators": [{"ruleKey": "second"}]},
         ]
     }
@@ -56,6 +62,9 @@ def test_transition_and_rule_order_is_preserved() -> None:
     result = normalize_workflow_payload(payload)
 
     assert result["transitions"] == payload["transitions"]
+    assert [
+        validator["ruleKey"] for validator in result["transitions"][0]["validators"]
+    ] == ["first", "second"]
 
 
 def test_unknown_rule_fields_survive_normalization() -> None:
@@ -103,13 +112,34 @@ def test_change_result_marks_noop_as_not_written() -> None:
     assert result["before_hash"] == result["after_hash"]
 
 
+def test_candidate_diff_removes_trailing_list_items_individually() -> None:
+    """Candidate list shortening must produce element-level removals."""
+    changes = diff_candidate_payload(
+        {"validators": [{"ruleKey": "first"}, {"ruleKey": "second"}]},
+        {"validators": [{"ruleKey": "first"}]},
+    )
+
+    assert changes == [
+        {
+            "operation": "remove",
+            "path": "/validators/1",
+            "value": {"ruleKey": "second"},
+        }
+    ]
+
+
 def test_unsupported_rule_keys_are_deterministic() -> None:
     """Explicit candidate rule keys must be checked against Jira capabilities."""
     payload = {
         "workflows": [
             {
                 "transitions": [
-                    {"validators": [{"ruleKey": "app:unsupported"}]},
+                    {
+                        "validators": [
+                            {"ruleKey": "app:z-unsupported"},
+                            {"ruleKey": "app:a-unsupported"},
+                        ]
+                    },
                     {"actions": [{"ruleKey": "app:supported"}]},
                 ]
             }
@@ -117,4 +147,7 @@ def test_unsupported_rule_keys_are_deterministic() -> None:
     }
     capabilities = {"systemRules": [{"ruleKey": "app:supported"}]}
 
-    assert unsupported_workflow_rule_keys(payload, capabilities) == ["app:unsupported"]
+    assert unsupported_workflow_rule_keys(payload, capabilities) == [
+        "app:a-unsupported",
+        "app:z-unsupported",
+    ]

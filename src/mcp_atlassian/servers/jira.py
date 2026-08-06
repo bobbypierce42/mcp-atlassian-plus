@@ -427,7 +427,26 @@ def _task_id_from_response(response: dict[str, Any]) -> str | None:
             if part == "task":
                 task_id = path_parts[index + 1]
                 return task_id or None
-    if response.get("status") and isinstance(response.get("id"), str):
+    task_states = {
+        "ENQUEUED",
+        "RUNNING",
+        "COMPLETE",
+        "COMPLETED",
+        "SUCCESS",
+        "SUCCEEDED",
+        "FAILED",
+        "ERROR",
+        "CANCEL_REQUESTED",
+        "CANCELLED",
+        "CANCELED",
+        "DEAD",
+    }
+    status = response.get("status")
+    if (
+        isinstance(status, str)
+        and status.upper() in task_states
+        and isinstance(response.get("id"), str)
+    ):
         return response["id"] or None
     return None
 
@@ -2149,9 +2168,24 @@ async def update_workflow_scheme(
         jira.read_workflow_schemes, workflow_scheme_ids=[scheme_id]
     )
     if len(reread_schemes) != 1:
-        raise ValueError(
-            f"Expected one workflow scheme after update, received {len(reread_schemes)}"
+        unverified = build_candidate_change_result(
+            scheme_id,
+            current,
+            candidate,
+            write_performed=True,
+            verification={
+                "verified": False,
+                "reason": (
+                    "The write succeeded, but the reread returned "
+                    f"{len(reread_schemes)} schemes; verify the scheme manually."
+                ),
+                "reread_schemes": reread_schemes,
+            },
         )
+        unverified["apply_response"] = apply_response
+        if task_result is not None:
+            unverified["task"] = task_result
+        return json.dumps(unverified, indent=2, ensure_ascii=False)
     reread = jira.workflow_scheme_update_projection(reread_schemes[0])
     verification_diff = diff_candidate_payload(
         _without_workflow_versions(reread),
@@ -2210,7 +2244,7 @@ async def create_workflow_scheme_draft(
             "write_performed": True,
             "apply_response": draft,
             "after": reread,
-            "verification": {"verified": True},
+            "verification": {"verified": isinstance(reread, dict) and bool(reread)},
         },
         indent=2,
         ensure_ascii=False,
@@ -2451,7 +2485,13 @@ async def get_board_projects(
     ctx: Context,
     board_id: Annotated[int, Field(description="Jira Software board ID.", ge=1)],
     full: Annotated[
-        bool, Field(description="Use the full static project association view.")
+        bool,
+        Field(
+            description=(
+                "Use the full static project association view. Cannot be combined "
+                "with start_at or max_results."
+            )
+        ),
     ] = False,
     start_at: Annotated[int, Field(description="Starting index.", ge=0)] = 0,
     max_results: Annotated[
@@ -2817,8 +2857,10 @@ async def set_project_feature_state(
     state: Annotated[str, Field(description="ENABLED or DISABLED.")],
 ) -> str:
     """Set a supported project feature with no-op detection and verification."""
-    jira = await get_jira_fetcher(ctx)
     desired_state = state.upper()
+    if desired_state not in {"ENABLED", "DISABLED"}:
+        raise ValueError("state must be ENABLED or DISABLED")
+    jira = await get_jira_fetcher(ctx)
     before_response = await run_jira_fetcher_call(
         jira.get_project_features, project_id_or_key
     )
