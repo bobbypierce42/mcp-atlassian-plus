@@ -201,6 +201,8 @@ def wait_for_callback(timeout: int = 300) -> bool:
 def parse_redirect_uri(redirect_uri: str) -> tuple[str, int]:
     """Parse the redirect URI to extract host and port."""
     parsed = urllib.parse.urlparse(redirect_uri)
+    if parsed.hostname is None:
+        raise ValueError(f"Redirect URI {redirect_uri!r} has no parseable hostname")
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
     return parsed.hostname, port
 
