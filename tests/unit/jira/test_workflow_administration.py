@@ -280,6 +280,40 @@ def test_validate_workflow_update_sends_validation_envelope(
     )
 
 
+def test_validate_workflow_only_update_omits_top_level_status_edits(
+    workflow_mixin: WorkflowAdministrationMixin,
+) -> None:
+    """Existing statuses can be referenced without requesting status edits."""
+    candidate = _workflow_update_payload()
+    candidate.pop("statuses")
+    workflow_mixin.jira.post.return_value = {"errors": []}
+
+    result = workflow_mixin.validate_workflow_update(candidate)
+
+    assert result == {"errors": []}
+    workflow_mixin.jira.post.assert_called_once_with(
+        "https://test.atlassian.net/rest/api/3/workflows/update/validation",
+        data={
+            "payload": candidate,
+            "validationOptions": {"levels": ["ERROR", "WARNING"]},
+        },
+        params=None,
+    )
+
+
+def test_validate_workflow_update_rejects_reference_only_status_edit(
+    workflow_mixin: WorkflowAdministrationMixin,
+) -> None:
+    """Partial top-level status edits remain invalid under Jira's API schema."""
+    candidate = _workflow_update_payload()
+    candidate["statuses"] = [{"statusReference": "10000"}]
+
+    with pytest.raises(ValueError, match="statuses/0/name"):
+        workflow_mixin.validate_workflow_update(candidate)
+
+    workflow_mixin.jira.post.assert_not_called()
+
+
 def test_apply_workflow_update_uses_official_bulk_update_endpoint(
     workflow_mixin: WorkflowAdministrationMixin,
 ) -> None:

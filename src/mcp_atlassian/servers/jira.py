@@ -1777,7 +1777,12 @@ async def validate_workflow_update(
     update_payload: Annotated[
         str,
         Field(
-            description="Complete official workflow update payload as a JSON object string."
+            description=(
+                "Official WorkflowUpdateRequest JSON object string. For graph-only "
+                "edits that reuse existing statuses, omit top-level statuses or "
+                "set it to []; include name, statusCategory, and statusReference "
+                "only for actual status edits."
+            )
         ),
     ],
     validation_levels: Annotated[
@@ -1816,7 +1821,12 @@ async def apply_workflow_update(
     update_payload: Annotated[
         str,
         Field(
-            description="Complete official workflow update payload as a JSON object string."
+            description=(
+                "Official WorkflowUpdateRequest JSON object string. For graph-only "
+                "edits that reuse existing statuses, omit top-level statuses or "
+                "set it to []; include name, statusCategory, and statusReference "
+                "only for actual status edits."
+            )
         ),
     ],
     validation_levels: Annotated[

@@ -55,9 +55,7 @@ class StatusAdministrationMixin(JiraClient):
             if aggregate is None:
                 aggregate = status_page.to_simplified_dict()
                 aggregate["values"] = []
-            values.extend(
-                status.to_simplified_dict() for status in status_page.values
-            )
+            values.extend(status.to_simplified_dict() for status in status_page.values)
 
             next_page = status_page.next_page
             if status_page.is_last is True or not next_page:
@@ -80,9 +78,7 @@ class StatusAdministrationMixin(JiraClient):
         self._require_status_cloud()
         if not status_id_or_name.strip():
             raise ValueError("status_id_or_name is required")
-        response = self._get_api3(
-            f"status/{quote(status_id_or_name, safe='')}"
-        )
+        response = self._get_api3(f"status/{quote(status_id_or_name, safe='')}")
         if not isinstance(response, dict):
             raise ValueError("Jira status response must be an object")
         return JiraStatusDefinition.from_api_response(response).to_simplified_dict()
@@ -283,7 +279,9 @@ class StatusAdministrationMixin(JiraClient):
         """Extract query parameters from Jira's status search continuation URL."""
         parsed_query = parse_qs(urlparse(next_page).query)
         if not parsed_query:
-            raise ValueError("Jira status search nextPage did not contain query parameters")
+            raise ValueError(
+                "Jira status search nextPage did not contain query parameters"
+            )
         return {
             key: query_values[-1]
             for key, query_values in parsed_query.items()

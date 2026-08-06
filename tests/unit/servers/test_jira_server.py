@@ -994,6 +994,57 @@ async def test_validate_workflow_update_is_non_mutating(jira_client, mock_jira_f
 
 
 @pytest.mark.anyio
+async def test_apply_workflow_update_allows_omitted_top_level_status_edits(
+    jira_client, mock_jira_fetcher
+):
+    """Workflow graph edits can reuse global statuses without editing them."""
+    before = _workflow_graph()
+    after = _workflow_graph("Candidate")
+    payload = {"workflows": [after]}
+    global_status = {
+        "description": "",
+        "id": "10000",
+        "name": "To Do",
+        "scope": {"type": "GLOBAL"},
+        "statusCategory": "TODO",
+        "statusReference": "10000",
+    }
+    mock_jira_fetcher.get_workflow_snapshot.side_effect = [
+        {"workflow": before, "statuses": [global_status]},
+        {"workflow": after, "statuses": [global_status]},
+    ]
+    mock_jira_fetcher.get_workflow_capabilities.return_value = {
+        "systemRules": [
+            {"ruleKey": "future:condition"},
+            {"ruleKey": "future:validator"},
+            {"ruleKey": "future:action"},
+            {"ruleKey": "future:trigger"},
+        ]
+    }
+    mock_jira_fetcher.validate_workflow_update.return_value = {
+        "valid": True,
+        "errors": [],
+    }
+    mock_jira_fetcher.apply_workflow_update.return_value = {"updated": True}
+
+    response = await jira_client.call_tool(
+        "jira_apply_workflow_update",
+        {
+            "workflow_id": "workflow-1",
+            "update_payload": json.dumps(payload),
+        },
+    )
+
+    content = json.loads(response.content[0].text)
+    assert content["write_performed"] is True
+    assert content["verification"]["verified"] is True
+    mock_jira_fetcher.validate_workflow_update.assert_called_once_with(
+        payload, ["ERROR", "WARNING"]
+    )
+    mock_jira_fetcher.apply_workflow_update.assert_called_once_with(payload)
+
+
+@pytest.mark.anyio
 async def test_apply_workflow_update_noop_makes_no_write(
     jira_client, mock_jira_fetcher
 ):

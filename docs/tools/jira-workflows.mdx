@@ -143,7 +143,7 @@ Validate a workflow update with Jira without applying it.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `update_payload` | `string` | Yes | Complete official workflow update payload as a JSON object string. |
+| `update_payload` | `string` | Yes | Official WorkflowUpdateRequest JSON object string. For graph-only edits that reuse existing statuses, omit top-level statuses or set it to []; include name, statusCategory, and statusReference only for actual status edits. |
 | `validation_levels` | `string` | No | Comma-separated validation levels; defaults to ERROR,WARNING. |
 
 ---
@@ -159,7 +159,7 @@ Validate, apply, reread, and verify one workflow update.
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `workflow_id` | `string` | Yes | Exactly one workflow entity ID. |
-| `update_payload` | `string` | Yes | Complete official workflow update payload as a JSON object string. |
+| `update_payload` | `string` | Yes | Official WorkflowUpdateRequest JSON object string. For graph-only edits that reuse existing statuses, omit top-level statuses or set it to []; include name, statusCategory, and statusReference only for actual status edits. |
 | `validation_levels` | `string` | No | Comma-separated validation levels; defaults to ERROR,WARNING. |
 
 ---
