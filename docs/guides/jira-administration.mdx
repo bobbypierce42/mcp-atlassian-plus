@@ -1,0 +1,187 @@
+---
+title: "Jira Administration"
+description: "Safely inspect, validate, and update Jira Cloud workflows, schemes, projects, and supported board settings"
+---
+
+This MCP adds configuration administration to the existing Jira tools. It does
+not turn `jira_transition_issue` into an administration operation:
+
+- `jira_transition_issue` changes one issue's current status.
+- `jira_*workflow*` tools edit the workflow definition: statuses, transitions,
+  conditions, validators, actions, triggers, and their rules.
+- Workflow schemes map workflows to projects and issue types.
+- Board settings are a separate Jira Software API surface. They are not a
+  workflow scheme and are not inferred from a board's filter.
+
+## Safety model
+
+The intended sequence is:
+
+1. Read a workflow or scheme.
+2. Export a normalized snapshot and retain its hash.
+3. Diff a candidate locally.
+4. Validate the exact official payload with Jira.
+5. Apply only after explicit confirmation.
+6. Reread Jira and return a structured diff and verification result.
+
+An unchanged workflow returns an empty diff and does not call validation or the
+write endpoint. Workflow and scheme updates include the Jira version identity;
+the MCP refuses a stale candidate when the current version no longer matches.
+Unsupported or incomplete rule payloads fail closed. Unknown rule keys must be
+advertised by Jira's workflow-capabilities response before an apply is allowed.
+
+Administration write tools require all of the following:
+
+- `READ_ONLY_MODE=false`.
+- The administration toolset is enabled, for example
+  `TOOLSETS=jira_workflows,jira_workflow_schemes,jira_board_settings`.
+- `JIRA_ADMIN_WRITE_ENABLED=true`.
+- The Jira identity has the relevant Jira permission and OAuth/API-token
+  authority.
+
+Keep the administration toolsets read-only by default. The final gate is an
+explicit local-server setting; it is not a Jira permission substitute.
+
+## Safe examples
+
+Inspect and export a workflow:
+
+```text
+Use jira_get_workflow with workflow_id="<workflow-entity-id>".
+Then use jira_export_workflow with the same ID and save the returned hash.
+```
+
+Diff a candidate without writing:
+
+```text
+Use jira_diff_workflow with workflow_id="<workflow-entity-id>" and the
+complete candidate workflow graph from the export, changing only the intended
+transition/rule fields.
+```
+
+Validate without applying:
+
+```json
+{
+  "statuses": [],
+  "workflows": [
+    {
+      "id": "<workflow-entity-id>",
+      "version": {"id": "<version-id>", "versionNumber": 4},
+      "statuses": [],
+      "transitions": []
+    }
+  ]
+}
+```
+
+The example is intentionally only a shape illustration. A real update must
+include the complete workflow graph, including every transition's actions,
+conditions, validators, triggers, links, properties, and status layout data.
+Use `jira_validate_workflow_update` first. Use
+`jira_apply_workflow_update` only with the exact versioned payload that was
+validated and reviewed.
+
+For an immediate workflow-scheme change, use
+`jira_validate_workflow_scheme_update` first. Jira does not expose a separate
+server-side validate-only endpoint for the versioned scheme update; this tool
+performs local shape/version checks and the official required-status-mappings
+preflight, and never calls the scheme update endpoint. The write tool also has
+an explicit `validate_only` mode for callers that have the administration
+toolset enabled.
+
+## Official Cloud API coverage
+
+The implementation uses the documented Jira Cloud REST APIs:
+
+| Concern | API resources used | Coverage |
+| --- | --- | --- |
+| Workflow search/read | `GET /rest/api/3/workflows/search`, `POST /rest/api/3/workflows` | List and complete graph/status snapshots |
+| Workflow capabilities | `GET /rest/api/3/workflows/capabilities` | Discover supported rule keys and sources |
+| Workflow validation/update | `POST /rest/api/3/workflows/update/validation`, `POST /rest/api/3/workflows/update` | Dry-run, versioned controlled apply, reread/verify |
+| Workflow schemes | `POST /rest/api/3/workflowscheme/read`, `GET /rest/api/3/workflowscheme/project`, `POST /rest/api/3/workflowscheme/update` | Read schemes, inspect project associations, update mappings |
+| Required status mappings | `POST /rest/api/3/workflowscheme/update/mappings` | Preflight status migrations before a scheme change |
+| Scheme drafts | `/rest/api/3/workflowscheme/{id}/draft` and `/draft/publish` | Explicit draft lifecycle; publish requires status mappings and is asynchronous |
+| Board settings | Jira Software `/rest/agile/1.0/board/...` | Board read/configuration, feature toggles, and custom properties only |
+| Project setup | `/rest/api/3/project/...` | Project/features/statuses/properties supported by the public API |
+
+The public workflow API is not the same as Jira's browser editor payload. No
+private UI endpoint or arbitrary REST passthrough is used. The older singular
+`GET /rest/api/3/workflow/search` endpoint is not used for new listing work;
+Atlassian documents the plural workflow search endpoint as its replacement.
+
+Jira also documents `/rest/api/3/workflow/rule/config` for transition-rule
+configuration. That API is restricted to rules created by the calling Connect
+or Forge app, and its delete operation is Connect-only. A local API-token MCP
+cannot use it as a general-purpose editor for Jira or marketplace rules. The
+MCP therefore preserves and updates supported rule collections embedded in the
+official workflow graph (`conditions`, `validators`, `actions`, and `triggers`)
+and fails closed when the tenant does not advertise a rule key through the
+workflow-capabilities response.
+
+## Permissions and scopes
+
+Exact requirements vary by endpoint and tenant. In broad terms:
+
+- Workflow reads require Jira global administration for all workflows, or
+  project administration plus view-workflow permission for project-scoped
+  workflows. The recommended classic OAuth scope is
+  `manage:jira-configuration`; granular reads use `read:workflow:jira`.
+- Workflow validation and updates require project administration permissions
+  and the granular `write:workflow:jira` scope. The recommended classic scope
+  remains `manage:jira-configuration`.
+- Workflow scheme reads and project associations use
+  `read:workflow-scheme:jira` (plus related project/workflow reads where the
+  endpoint requires them). Scheme updates and draft publishing use
+  `write:workflow-scheme:jira` and Jira administration/project permissions.
+- Board reads use Jira Software board scopes such as
+  `read:board-scope:jira-software` or
+  `read:board-scope.admin:jira-software`, depending on the resource. Board
+  feature/property writes use
+  `write:board-scope.admin:jira-software`; deletion uses the corresponding
+  `delete:...` scope. The caller must be able to view or modify the board.
+
+For API-token Basic authentication, the token is an account credential rather
+than an OAuth scope declaration. The account still needs the Jira permissions
+required by the endpoint. Never put a token in a prompt, test fixture, commit,
+or documentation example.
+
+See Atlassian's [workflow API reference](https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-workflows/),
+[workflow scheme API reference](https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-workflow-schemes/),
+[workflow scheme draft API reference](https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-workflow-scheme-drafts/),
+and [Jira Software board API reference](https://developer.atlassian.com/cloud/jira/software/rest/api-group-board/)
+for endpoint-specific permission and scope details.
+
+## Cloud and Data Center limits
+
+The workflow-definition bulk read/update, workflow capabilities, versioned
+workflow-scheme mapping, and board administration mixins are explicitly
+Cloud-only. On Jira Data Center/Server, these tools fail closed with a Cloud
+support error. Existing issue, project, and transition tools retain their
+existing Cloud/Data Center behavior.
+
+The public APIs do not provide a general writer for every Jira administration
+surface. In particular, this MCP does not expose writes for native board
+columns/status-to-column mappings, estimation, ranking, quick-filter
+definitions, arbitrary workflow editor UI state, app-owned transition-rule
+configuration unavailable to API-token callers, or unsupported workflow rule
+types. Those omissions are intentional: the server must not silently drop
+configuration or fall back to private Jira UI endpoints.
+
+Board custom properties are limited to valid non-null JSON values of at most
+32,768 UTF-8 bytes. Jira may also mark individual board features
+`toggleLocked`; the MCP reports that state and refuses a conflicting toggle.
+
+## Snapshot and rollback guidance
+
+Before a write, save the complete export returned by the MCP, including its
+hash and workflow/scheme version. Keep the original JSON outside the repository
+if it contains tenant-specific configuration. A rollback is a new explicit
+versioned update made from that snapshot after rereading the current version;
+never replay an old version blindly. For active workflow schemes, prefer the
+draft lifecycle and publish only after reviewing required status migrations.
+
+The MCP does not promise a transaction across a workflow update, a scheme
+mapping, and a board setting. Treat each as an independently verified change
+and record the returned `write_performed`, `apply_response`, `diff`, and
+`verification` fields.

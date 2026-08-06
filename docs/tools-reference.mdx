@@ -1,9 +1,9 @@
 ---
 title: "Tools Reference"
-description: "Overview of all 98 MCP tools for Jira and Confluence — organized by category with quick links"
+description: "Overview of all 137 registered MCP tools for Jira and Confluence — organized by category with quick links"
 ---
 
-MCP Atlassian provides **98 tools** for interacting with Jira and Confluence. Tools are organized by category below.
+MCP Atlassian provides **137 registered tools** for interacting with Jira and Confluence. Jira administration write tools additionally require `JIRA_ADMIN_WRITE_ENABLED=true`. Tools are organized by category below.
 
 ## Jira Tools
 
@@ -63,7 +63,7 @@ MCP Atlassian provides **98 tools** for interacting with Jira and Confluence. To
 
 Toolsets group related tools for easier management via `TOOLSETS` env var or `--toolsets` flag.
 
-**Jira Toolsets (16):**
+**Jira Toolsets (21):**
 
 | Toolset | Core | Tools |
 |---------|:----:|-------|
@@ -71,6 +71,11 @@ Toolsets group related tools for easier management via `TOOLSETS` env var or `--
 | `jira_fields` | Yes | `jira_search_fields`, `jira_get_field_options` |
 | `jira_comments` | Yes | `jira_add_comment`, `jira_edit_comment` |
 | `jira_transitions` | Yes | `jira_get_transitions`, `jira_transition_issue` |
+| `jira_workflows` | No | `jira_list_workflows`, `jira_get_workflow`, `jira_get_workflow_capabilities`, `jira_preview_workflow`, `jira_export_workflow`, `jira_diff_workflow`, `jira_validate_workflow_update`, `jira_apply_workflow_update` |
+| `jira_workflow_schemes` | No | `jira_get_workflow_schemes`, `jira_get_workflow_scheme_project_associations`, `jira_get_workflow_scheme_required_mappings`, `jira_assign_workflow_scheme_to_project`, `jira_validate_workflow_scheme_update`, `jira_get_workflow_scheme_draft`, `jira_update_workflow_scheme`, `jira_create_workflow_scheme_draft`, `jira_update_workflow_scheme_draft`, `jira_publish_workflow_scheme_draft` |
+| `jira_board_settings` | No | `jira_list_board_settings`, `jira_get_board`, `jira_get_board_settings`, `jira_get_board_configuration`, `jira_get_board_features`, `jira_get_board_projects`, `jira_get_board_quick_filters`, `jira_get_board_property_keys`, `jira_get_board_property`, `jira_toggle_board_feature`, `jira_set_board_property`, `jira_delete_board_property` |
+| `jira_project_admin` | No | `jira_get_project_administration`, `jira_get_project_features`, `jira_get_project_statuses`, `jira_get_project_property_keys`, `jira_get_project_property`, `jira_set_project_feature_state`, `jira_set_project_property`, `jira_delete_project_property` |
+| `jira_agile_governance` | No | `jira_inspect_agile_governance` |
 | `jira_projects` | No | `jira_get_project_issue_types`, `jira_get_create_fields`, `jira_get_project_versions`, `jira_get_project_components`, `jira_get_all_projects`, `jira_search_projects`, `jira_get_project_fields`, `jira_create_version`, `jira_batch_create_versions`, `jira_update_version` |
 | `jira_agile` | No | `jira_get_agile_boards`, `jira_get_board_issues`, `jira_get_sprints_from_board`, `jira_get_sprint_issues`, `jira_create_sprint`, `jira_update_sprint`, `jira_add_issues_to_sprint`, `jira_move_issues_to_backlog` |
 | `jira_links` | No | `jira_get_link_types`, `jira_link_to_epic`, `jira_create_issue_link`, `jira_create_remote_issue_link`, `jira_remove_issue_link` |
@@ -111,7 +116,7 @@ TOOLSETS=default,jira_agile,jira_attachments
 # Enable deprecated tools only while migrating to their replacements:
 TOOLSETS=legacy
 
-# Enable all toolsets (98 tools)
+# Enable all toolsets (137 tools)
 TOOLSETS=all
 
 # Command line

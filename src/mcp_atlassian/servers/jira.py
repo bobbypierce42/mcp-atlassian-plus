@@ -12,15 +12,35 @@ from pydantic import AliasChoices, Field
 from requests.exceptions import HTTPError
 
 from mcp_atlassian.exceptions import MCPAtlassianAuthenticationError
+from mcp_atlassian.jira.agile_governance import evaluate_board_governance
 from mcp_atlassian.jira.constants import DEFAULT_READ_JIRA_FIELDS
 from mcp_atlassian.jira.forms_common import convert_datetime_to_timestamp
+from mcp_atlassian.jira.workflow_administration import (
+    validate_workflow_update_payload,
+)
+from mcp_atlassian.jira.workflow_change_control import (
+    build_candidate_change_result,
+    build_change_result,
+    diff_candidate_payload,
+    diff_workflow_payload,
+    normalize_workflow_payload,
+    unsupported_workflow_rule_keys,
+    workflow_hash,
+)
+from mcp_atlassian.jira.workflow_schemes import (
+    validate_workflow_scheme_draft_payload,
+    validate_workflow_scheme_update_payload,
+)
 from mcp_atlassian.models.jira import JiraAttachment
 from mcp_atlassian.models.jira.common import JiraUser
 from mcp_atlassian.servers.async_utils import run_jira_fetcher_call
 from mcp_atlassian.servers.dependencies import get_jira_fetcher
 from mcp_atlassian.servers.error_handling import ErrorPreservingFastMCP
 from mcp_atlassian.servers.helpers import resolve_transition
-from mcp_atlassian.utils.decorators import check_write_access
+from mcp_atlassian.utils.decorators import (
+    check_admin_write_access,
+    check_write_access,
+)
 from mcp_atlassian.utils.env import get_regex_env
 from mcp_atlassian.utils.media import (
     ATTACHMENT_MAX_BYTES,
@@ -187,6 +207,267 @@ def _parse_additional_fields(
         except json.JSONDecodeError as e:
             raise ValueError(f"additional_fields is not valid JSON: {e}") from e
     raise ValueError("additional_fields must be a dictionary or JSON string.")
+
+
+def _parse_admin_json_object(
+    value: dict[str, Any] | str,
+    field_name: str,
+) -> dict[str, Any]:
+    """Parse an administration payload from a dictionary or JSON string."""
+    if isinstance(value, dict):
+        return value
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field_name} must be a JSON object")
+    try:
+        parsed = json.loads(value)
+    except json.JSONDecodeError as e:
+        raise ValueError(f"{field_name} is not valid JSON: {e}") from e
+    if not isinstance(parsed, dict):
+        raise ValueError(f"{field_name} must be a JSON object")
+    return parsed
+
+
+def _parse_admin_json_value(value: str, field_name: str) -> Any:
+    """Parse any JSON value used by an official property endpoint."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field_name} must be a JSON value")
+    try:
+        parsed = json.loads(value)
+    except json.JSONDecodeError as e:
+        raise ValueError(f"{field_name} is not valid JSON: {e}") from e
+    if parsed is None:
+        raise ValueError(f"{field_name} must not be null")
+    return parsed
+
+
+def _parse_admin_id_list(value: str | None, field_name: str) -> list[str] | None:
+    """Parse a comma-separated or JSON-array administration identifier list."""
+    if value is None or not value.strip():
+        return None
+    stripped = value.strip()
+    if stripped.startswith("["):
+        try:
+            parsed = json.loads(stripped)
+        except json.JSONDecodeError as e:
+            raise ValueError(f"{field_name} is not valid JSON: {e}") from e
+        if not isinstance(parsed, list):
+            raise ValueError(
+                f"{field_name} must be a JSON array or comma-separated list"
+            )
+        result = [str(item).strip() for item in parsed if str(item).strip()]
+    else:
+        result = [item.strip() for item in stripped.split(",") if item.strip()]
+    return result or None
+
+
+def _extract_workflow_candidate(
+    update_payload: dict[str, Any], workflow_id: str
+) -> dict[str, Any]:
+    """Extract exactly one target workflow from an official update payload."""
+    workflows = update_payload.get("workflows")
+    if not isinstance(workflows, list):
+        raise ValueError("update_payload.workflows must be a JSON array")
+    if len(workflows) != 1:
+        raise ValueError(
+            "update_payload.workflows must contain exactly one workflow; "
+            "the controlled apply tool does not apply unrelated workflows"
+        )
+    matches = [
+        workflow
+        for workflow in workflows
+        if isinstance(workflow, dict) and str(workflow.get("id")) == workflow_id
+    ]
+    if len(matches) != 1:
+        raise ValueError(
+            "update_payload.workflows must contain exactly one workflow matching "
+            f"workflow_id={workflow_id!r}"
+        )
+    return matches[0]
+
+
+def _require_workflow_version(candidate: dict[str, Any]) -> dict[str, Any]:
+    """Require the version object needed for a safe workflow update."""
+    version = candidate.get("version")
+    if not isinstance(version, dict) or not version.get("id"):
+        raise ValueError(
+            "The candidate workflow must include version.id and version.versionNumber"
+        )
+    version_number = version.get("versionNumber")
+    if isinstance(version_number, bool) or not isinstance(version_number, int):
+        raise ValueError(
+            "The candidate workflow must include integer version.versionNumber"
+        )
+    return version
+
+
+def _workflow_version_matches(
+    current: dict[str, Any], candidate: dict[str, Any]
+) -> bool:
+    """Compare the server version identity with a candidate snapshot."""
+    current_version = current.get("version")
+    candidate_version = candidate.get("version")
+    return (
+        isinstance(current_version, dict)
+        and isinstance(candidate_version, dict)
+        and (
+            current_version.get("id") == candidate_version.get("id")
+            and current_version.get("versionNumber")
+            == candidate_version.get("versionNumber")
+        )
+    )
+
+
+def _workflow_rule_shape_errors(candidate: dict[str, Any]) -> list[str]:
+    """Find malformed rule entries before Jira validation or a write."""
+    try:
+        validate_workflow_update_payload(candidate)
+    except ValueError as error:
+        return [str(error)]
+    return []
+
+
+def _workflow_editability_error(workflow: dict[str, Any]) -> dict[str, str] | None:
+    """Return a safety error when Jira explicitly marks a workflow read-only."""
+    if workflow.get("isEditable") is False:
+        return {
+            "type": "workflow_not_editable",
+            "message": "Jira marked this workflow as not editable; no write was attempted.",
+        }
+    operations = workflow.get("operations")
+    if isinstance(operations, dict) and operations.get("canEdit") is False:
+        return {
+            "type": "workflow_not_editable",
+            "message": "Jira marked workflow editing as unavailable; no write was attempted.",
+        }
+    return None
+
+
+def _workflow_snapshot_update_payload(snapshot: dict[str, Any]) -> dict[str, Any]:
+    """Convert a complete read snapshot into the update comparison envelope."""
+    workflow = snapshot.get("workflow")
+    statuses = snapshot.get("statuses")
+    if not isinstance(workflow, dict) or not isinstance(statuses, list):
+        raise ValueError("Jira workflow snapshot must contain workflow and statuses")
+    return {"statuses": statuses, "workflows": [workflow]}
+
+
+def _workflow_snapshot_candidate(
+    candidate: dict[str, Any], current_snapshot: dict[str, Any]
+) -> dict[str, Any]:
+    """Accept an exported snapshot or a raw graph for the diff tool."""
+    if isinstance(candidate.get("workflow"), dict):
+        statuses = candidate.get("statuses")
+        if not isinstance(statuses, list):
+            raise ValueError("candidate_workflow.statuses must be a JSON array")
+        return {"workflow": candidate["workflow"], "statuses": statuses}
+    return {"workflow": candidate, "statuses": current_snapshot["statuses"]}
+
+
+def _without_workflow_versions(value: Any) -> Any:
+    """Remove only Jira-managed workflow or scheme versions."""
+    if not isinstance(value, dict):
+        return value
+
+    result = dict(value)
+    result.pop("version", None)
+    workflows = value.get("workflows")
+    if isinstance(workflows, list):
+        normalized_workflows: list[Any] = []
+        for workflow in workflows:
+            if isinstance(workflow, dict):
+                workflow_copy = dict(workflow)
+                workflow_copy.pop("version", None)
+                normalized_workflows.append(workflow_copy)
+            else:
+                normalized_workflows.append(workflow)
+        result["workflows"] = normalized_workflows
+    return result
+
+
+def _workflow_scheme_id_for_project(
+    associations: dict[str, Any], project_id: str
+) -> str | None:
+    """Extract a project's assigned workflow-scheme ID from Jira's container."""
+    values = associations.get("values", [])
+    if not isinstance(values, list):
+        return None
+    for association in values:
+        if not isinstance(association, dict):
+            continue
+        project_ids = association.get("projectIds", [])
+        if project_id not in {str(item) for item in project_ids}:
+            if str(association.get("projectId")) != project_id:
+                continue
+        workflow_scheme = association.get("workflowScheme")
+        if isinstance(workflow_scheme, dict) and workflow_scheme.get("id") is not None:
+            return str(workflow_scheme["id"])
+        if association.get("workflowSchemeId") is not None:
+            return str(association["workflowSchemeId"])
+    return None
+
+
+def _task_id_from_response(response: dict[str, Any]) -> str | None:
+    """Extract a Jira asynchronous task ID from a response or Location URL."""
+    for key in ("taskId", "task_id"):
+        task_id = response.get(key)
+        if isinstance(task_id, str) and task_id:
+            return task_id
+
+    for key in ("location", "self"):
+        location = response.get(key)
+        if not isinstance(location, str) or not location:
+            continue
+        path_parts = [part for part in location.rstrip("/").split("/") if part]
+        for index, part in enumerate(path_parts[:-1]):
+            if part == "task":
+                task_id = path_parts[index + 1]
+                return task_id or None
+    if response.get("status") and isinstance(response.get("id"), str):
+        return response["id"] or None
+    return None
+
+
+def _feature_state(features: dict[str, Any], feature: str) -> str | None:
+    """Extract a board or project feature state from its feature container."""
+    values = features.get("features", [])
+    if not isinstance(values, list):
+        return None
+    for item in values:
+        if not isinstance(item, dict):
+            continue
+        if feature in {
+            str(item.get("boardFeature")),
+            str(item.get("feature")),
+            str(item.get("featureKey")),
+        }:
+            state = item.get("state")
+            return str(state).upper() if state is not None else None
+    return None
+
+
+def _property_keys(keys_response: dict[str, Any]) -> set[str]:
+    """Extract property keys from Jira's property-key response variants."""
+    values = keys_response.get("keys", [])
+    if not isinstance(values, list):
+        return set()
+    result: set[str] = set()
+    for value in values:
+        if isinstance(value, str):
+            result.add(value)
+        elif isinstance(value, dict) and value.get("key") is not None:
+            result.add(str(value["key"]))
+    return result
+
+
+def _verification_diff(
+    expected: dict[str, Any], actual: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """Compare reread configuration while ignoring Jira-managed version changes."""
+    expected_copy = dict(expected)
+    actual_copy = dict(actual)
+    expected_copy.pop("version", None)
+    actual_copy.pop("version", None)
+    return diff_workflow_payload(expected_copy, actual_copy)
 
 
 def _parse_request_field_values(
@@ -1152,6 +1433,1488 @@ async def get_transitions(
     # Underlying method returns list[dict] in the desired format
     transitions = jira.get_available_transitions(issue_key)
     return json.dumps(transitions, indent=2, ensure_ascii=False)
+
+
+@jira_mcp.tool(
+    tags={"jira", "read", "toolset:jira_workflows"},
+    annotations={"title": "List Workflow Definitions", "readOnlyHint": True},
+)
+async def list_workflows(
+    ctx: Context,
+    workflow_name: Annotated[
+        str | None,
+        Field(description="Optional workflow name filter."),
+    ] = None,
+    query_string: Annotated[
+        str | None,
+        Field(description="Optional case-insensitive workflow name query."),
+    ] = None,
+    project_id: Annotated[
+        str | None,
+        Field(description="Optional Jira project ID filter."),
+    ] = None,
+    is_active: Annotated[
+        bool | None,
+        Field(description="Optional active/inactive workflow filter."),
+    ] = None,
+    scope: Annotated[
+        str | None,
+        Field(description="Optional workflow scope filter."),
+    ] = None,
+    order_by: Annotated[
+        str | None,
+        Field(description="Optional Jira workflow ordering expression."),
+    ] = None,
+    expand: Annotated[
+        str | None,
+        Field(description="Optional comma-separated workflow expansions."),
+    ] = None,
+    start_at: Annotated[
+        int,
+        Field(description="Starting index for pagination.", ge=0),
+    ] = 0,
+    max_results: Annotated[
+        int,
+        Field(description="Maximum workflows to return.", ge=1, le=200),
+    ] = 50,
+) -> str:
+    """List Jira Cloud workflow definitions without changing any configuration."""
+    jira = await get_jira_fetcher(ctx)
+    result = jira.list_workflows(
+        workflow_name=workflow_name,
+        query_string=query_string,
+        project_id=project_id,
+        is_active=is_active,
+        scope=scope,
+        order_by=order_by,
+        expand=expand,
+        start_at=start_at,
+        max_results=max_results,
+    )
+    return json.dumps(result, indent=2, ensure_ascii=False)
+
+
+@jira_mcp.tool(
+    tags={"jira", "read", "toolset:jira_workflows"},
+    annotations={"title": "Get Workflow Definition", "readOnlyHint": True},
+)
+async def get_workflow(
+    ctx: Context,
+    workflow_id: Annotated[
+        str | None,
+        Field(description="Workflow entity ID; provide this or workflow_name."),
+    ] = None,
+    workflow_name: Annotated[
+        str | None,
+        Field(description="Workflow name; provide this or workflow_id."),
+    ] = None,
+) -> str:
+    """Retrieve one complete Jira Cloud workflow graph and related statuses."""
+    jira = await get_jira_fetcher(ctx)
+    snapshot = jira.get_workflow_snapshot(
+        workflow_id=workflow_id, workflow_name=workflow_name
+    )
+    return json.dumps(snapshot, indent=2, ensure_ascii=False)
+
+
+@jira_mcp.tool(
+    tags={"jira", "read", "toolset:jira_workflows"},
+    annotations={"title": "Get Workflow Capabilities", "readOnlyHint": True},
+)
+async def get_workflow_capabilities(
+    ctx: Context,
+    workflow_id: Annotated[
+        str | None,
+        Field(description="Optional workflow entity ID to scope capabilities."),
+    ] = None,
+    project_id: Annotated[
+        str | None,
+        Field(description="Optional Jira project ID to scope capabilities."),
+    ] = None,
+    issue_type_id: Annotated[
+        str | None,
+        Field(description="Optional issue type ID to scope capabilities."),
+    ] = None,
+) -> str:
+    """Retrieve Jira's supported workflow rule capabilities."""
+    jira = await get_jira_fetcher(ctx)
+    capabilities = jira.get_workflow_capabilities(
+        workflow_id=workflow_id,
+        project_id=project_id,
+        issue_type_id=issue_type_id,
+    )
+    return json.dumps(capabilities, indent=2, ensure_ascii=False)
+
+
+@jira_mcp.tool(
+    tags={"jira", "read", "toolset:jira_workflows"},
+    annotations={"title": "Preview Workflow", "readOnlyHint": True},
+)
+async def preview_workflow(
+    ctx: Context,
+    preview_payload: Annotated[
+        str,
+        Field(description="Official workflow preview request as a JSON object string."),
+    ],
+) -> str:
+    """Preview a project's workflows without applying a workflow change."""
+    jira = await get_jira_fetcher(ctx)
+    payload = _parse_admin_json_object(preview_payload, "preview_payload")
+    preview = jira.preview_workflow(payload)
+    return json.dumps(preview, indent=2, ensure_ascii=False)
+
+
+@jira_mcp.tool(
+    tags={"jira", "read", "toolset:jira_workflows"},
+    annotations={"title": "Export Workflow Definition", "readOnlyHint": True},
+)
+async def export_workflow(
+    ctx: Context,
+    workflow_id: Annotated[
+        str | None,
+        Field(description="Workflow entity ID; provide this or workflow_name."),
+    ] = None,
+    workflow_name: Annotated[
+        str | None,
+        Field(description="Workflow name; provide this or workflow_id."),
+    ] = None,
+) -> str:
+    """Export a complete normalized workflow/status snapshot with a stable hash."""
+    jira = await get_jira_fetcher(ctx)
+    snapshot = jira.get_workflow_snapshot(
+        workflow_id=workflow_id, workflow_name=workflow_name
+    )
+    normalized = normalize_workflow_payload(snapshot)
+    return json.dumps(
+        {
+            "workflow": normalized["workflow"],
+            "statuses": normalized["statuses"],
+            "hash": workflow_hash(normalized),
+        },
+        indent=2,
+        ensure_ascii=False,
+    )
+
+
+@jira_mcp.tool(
+    tags={"jira", "read", "toolset:jira_workflows"},
+    annotations={"title": "Diff Workflow Definition", "readOnlyHint": True},
+)
+async def diff_workflow(
+    ctx: Context,
+    workflow_id: Annotated[str, Field(description="Workflow entity ID.")],
+    candidate_workflow: Annotated[
+        str,
+        Field(description="Complete candidate workflow graph as a JSON object string."),
+    ],
+) -> str:
+    """Produce a deterministic diff without validating or applying a change."""
+    jira = await get_jira_fetcher(ctx)
+    candidate = _parse_admin_json_object(candidate_workflow, "candidate_workflow")
+    current_snapshot = jira.get_workflow_snapshot(
+        workflow_id=workflow_id, workflow_name=None
+    )
+    candidate_snapshot = _workflow_snapshot_candidate(candidate, current_snapshot)
+    result = build_change_result(workflow_id, current_snapshot, candidate_snapshot)
+    return json.dumps(result, indent=2, ensure_ascii=False)
+
+
+@jira_mcp.tool(
+    tags={"jira", "read", "toolset:jira_workflows"},
+    annotations={"title": "Validate Workflow Update", "readOnlyHint": True},
+)
+async def validate_workflow_update(
+    ctx: Context,
+    update_payload: Annotated[
+        str,
+        Field(
+            description="Complete official workflow update payload as a JSON object string."
+        ),
+    ],
+    validation_levels: Annotated[
+        str | None,
+        Field(
+            description="Comma-separated validation levels; defaults to ERROR,WARNING."
+        ),
+    ] = None,
+) -> str:
+    """Validate a workflow update with Jira without applying it."""
+    jira = await get_jira_fetcher(ctx)
+    payload = _parse_admin_json_object(update_payload, "update_payload")
+    levels = _parse_admin_id_list(validation_levels, "validation_levels") or [
+        "ERROR",
+        "WARNING",
+    ]
+    validation = jira.validate_workflow_update(payload, levels)
+    return json.dumps(
+        {"write_performed": False, "validation": validation},
+        indent=2,
+        ensure_ascii=False,
+    )
+
+
+@jira_mcp.tool(
+    tags={"jira", "write", "jira_admin_write", "toolset:jira_workflows"},
+    annotations={"title": "Apply Workflow Update", "destructiveHint": True},
+)
+@check_write_access
+@check_admin_write_access
+async def apply_workflow_update(
+    ctx: Context,
+    workflow_id: Annotated[str, Field(description="Exactly one workflow entity ID.")],
+    update_payload: Annotated[
+        str,
+        Field(
+            description="Complete official workflow update payload as a JSON object string."
+        ),
+    ],
+    validation_levels: Annotated[
+        str | None,
+        Field(
+            description="Comma-separated validation levels; defaults to ERROR,WARNING."
+        ),
+    ] = None,
+) -> str:
+    """Validate, apply, reread, and verify one workflow update."""
+    jira = await get_jira_fetcher(ctx)
+    payload = _parse_admin_json_object(update_payload, "update_payload")
+    candidate = _extract_workflow_candidate(payload, workflow_id)
+    candidate_version = _require_workflow_version(candidate)
+    shape_errors = _workflow_rule_shape_errors(payload)
+    if shape_errors:
+        result = build_candidate_change_result(
+            workflow_id,
+            {"statuses": [], "workflows": []},
+            payload,
+            error={
+                "type": "incomplete_workflow_payload",
+                "message": "The candidate workflow payload is incomplete or malformed.",
+                "details": shape_errors,
+            },
+        )
+        return json.dumps(result, indent=2, ensure_ascii=False)
+
+    current_snapshot = jira.get_workflow_snapshot(
+        workflow_id=workflow_id, workflow_name=None
+    )
+    current_workflow = current_snapshot["workflow"]
+    current_payload = _workflow_snapshot_update_payload(current_snapshot)
+    initial_result = build_candidate_change_result(
+        workflow_id, current_payload, payload
+    )
+    if not _workflow_version_matches(current_workflow, candidate):
+        initial_result["error"] = {
+            "type": "stale_workflow_version",
+            "message": (
+                "The candidate workflow version does not match the current Jira "
+                "workflow; reread and diff before retrying."
+            ),
+            "current_version": current_workflow.get("version"),
+            "candidate_version": candidate_version,
+        }
+        return json.dumps(initial_result, indent=2, ensure_ascii=False)
+    if not initial_result["diff"]:
+        return json.dumps(initial_result, indent=2, ensure_ascii=False)
+
+    editability_error = _workflow_editability_error(current_workflow)
+    if editability_error is not None:
+        initial_result["error"] = editability_error
+        return json.dumps(initial_result, indent=2, ensure_ascii=False)
+
+    capabilities = jira.get_workflow_capabilities(workflow_id=workflow_id)
+    unsupported_rule_keys = unsupported_workflow_rule_keys(payload, capabilities)
+    if unsupported_rule_keys:
+        initial_result["error"] = {
+            "type": "unsupported_workflow_rule",
+            "message": (
+                "The candidate contains workflow rule keys that Jira did not "
+                "advertise for this workflow. No write was attempted."
+            ),
+            "rule_keys": unsupported_rule_keys,
+        }
+        return json.dumps(initial_result, indent=2, ensure_ascii=False)
+
+    levels = _parse_admin_id_list(validation_levels, "validation_levels") or [
+        "ERROR",
+        "WARNING",
+    ]
+    validation = jira.validate_workflow_update(payload, levels)
+    validation_errors = validation.get("errors")
+    malformed_errors = validation_errors is not None and not isinstance(
+        validation_errors, list
+    )
+    has_errors = isinstance(validation_errors, list) and bool(validation_errors)
+    if validation.get("valid") is False or malformed_errors or has_errors:
+        initial_result["validation"] = validation
+        error_type = "workflow_validation_failed"
+        if isinstance(validation_errors, list) and any(
+            "unsupported" in str(error).lower() or "unknown rule" in str(error).lower()
+            for error in validation_errors
+        ):
+            error_type = "unsupported_workflow_rule"
+        initial_result["error"] = {
+            "type": error_type,
+            "message": "Jira rejected the workflow update during validation.",
+        }
+        return json.dumps(initial_result, indent=2, ensure_ascii=False)
+
+    apply_response = jira.apply_workflow_update(payload)
+    task_id = _task_id_from_response(apply_response)
+    task_result = None
+    if isinstance(task_id, str) and task_id:
+        task_result = jira.wait_for_task(task_id)
+    reread_snapshot = jira.get_workflow_snapshot(
+        workflow_id=workflow_id, workflow_name=None
+    )
+    reread_payload = _workflow_snapshot_update_payload(reread_snapshot)
+    verification_expected = _without_workflow_versions(payload)
+    verification_actual = _without_workflow_versions(reread_payload)
+    verification_diff = diff_candidate_payload(
+        verification_actual, verification_expected
+    )
+    result = build_candidate_change_result(
+        workflow_id,
+        current_payload,
+        reread_payload,
+        validation=validation,
+        write_performed=True,
+        verification={
+            "verified": not verification_diff,
+            "diff": verification_diff,
+            "expected_hash": workflow_hash(verification_expected),
+            "actual_hash": workflow_hash(verification_actual),
+        },
+    )
+    result["apply_response"] = apply_response
+    if task_result is not None:
+        result["task"] = task_result
+    return json.dumps(result, indent=2, ensure_ascii=False)
+
+
+def _workflow_scheme_update_preflight(
+    jira: Any,
+    candidate: dict[str, Any],
+    scheme_id: str,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Read and compare one scheme before any mapping or write operation."""
+    current_schemes = jira.read_workflow_schemes(workflow_scheme_ids=[scheme_id])
+    if len(current_schemes) != 1:
+        raise ValueError(
+            f"Expected one workflow scheme, received {len(current_schemes)}"
+        )
+    current_read = current_schemes[0]
+    current = jira.workflow_scheme_update_projection(current_read)
+    result = build_candidate_change_result(scheme_id, current, candidate)
+    if not _workflow_version_matches(current, candidate):
+        result["error"] = {
+            "type": "stale_workflow_scheme_version",
+            "message": (
+                "The candidate workflow scheme version does not match the current "
+                "Jira scheme; reread and diff before retrying."
+            ),
+            "current_version": current.get("version"),
+            "candidate_version": candidate.get("version"),
+        }
+        return current_read, current, result
+    if result["diff"]:
+        pending_task = current_read.get("taskId") or current_read.get("task_id")
+        if pending_task:
+            result["error"] = {
+                "type": "pending_workflow_scheme_task",
+                "message": (
+                    "Jira reports a pending workflow-scheme task; no concurrent "
+                    "update was attempted."
+                ),
+                "task_id": str(pending_task),
+            }
+    return current_read, current, result
+
+
+def _add_workflow_scheme_mapping_preflight(
+    jira: Any,
+    candidate: dict[str, Any],
+    result: dict[str, Any],
+) -> None:
+    """Add required status mappings and reject incomplete scheme updates."""
+    if result.get("error") or not result["diff"]:
+        return
+    mapping_paths_changed = any(
+        change["path"].startswith(("/workflowsForIssueTypes", "/defaultWorkflowId"))
+        for change in result["diff"]
+    )
+    if not mapping_paths_changed:
+        return
+    mapping_request = {
+        "id": candidate["id"],
+        "workflowsForIssueTypes": candidate["workflowsForIssueTypes"],
+    }
+    if "defaultWorkflowId" in candidate:
+        mapping_request["defaultWorkflowId"] = candidate["defaultWorkflowId"]
+    required_mappings = jira.get_required_workflow_scheme_mappings(mapping_request)
+    result["required_status_mappings"] = required_mappings
+    required = any(
+        isinstance(required_mappings.get(key), list) and required_mappings.get(key)
+        for key in ("statusMappingsByIssueTypes", "statusMappingsByWorkflows")
+    )
+    supplied = any(
+        isinstance(candidate.get(key), list) and candidate.get(key)
+        for key in ("statusMappingsByIssueTypeOverride", "statusMappingsByWorkflows")
+    )
+    if required and not supplied:
+        result["error"] = {
+            "type": "required_status_mappings",
+            "message": (
+                "Jira requires explicit status mappings for this workflow "
+                "scheme change; no write was attempted."
+            ),
+        }
+
+
+@jira_mcp.tool(
+    tags={"jira", "read", "toolset:jira_workflow_schemes"},
+    annotations={"title": "Get Workflow Schemes", "readOnlyHint": True},
+)
+async def get_workflow_schemes(
+    ctx: Context,
+    project_ids: Annotated[
+        str | None,
+        Field(description="Comma-separated or JSON-array Jira project IDs."),
+    ] = None,
+    workflow_scheme_ids: Annotated[
+        str | None,
+        Field(description="Comma-separated or JSON-array workflow scheme IDs."),
+    ] = None,
+) -> str:
+    """Inspect workflow schemes without changing project mappings."""
+    jira = await get_jira_fetcher(ctx)
+    schemes = jira.read_workflow_schemes(
+        project_ids=_parse_admin_id_list(project_ids, "project_ids"),
+        workflow_scheme_ids=_parse_admin_id_list(
+            workflow_scheme_ids, "workflow_scheme_ids"
+        ),
+    )
+    return json.dumps(schemes, indent=2, ensure_ascii=False)
+
+
+@jira_mcp.tool(
+    tags={"jira", "read", "toolset:jira_workflow_schemes"},
+    annotations={
+        "title": "Get Workflow Scheme Project Associations",
+        "readOnlyHint": True,
+    },
+)
+async def get_workflow_scheme_project_associations(
+    ctx: Context,
+    project_ids: Annotated[
+        str,
+        Field(description="Comma-separated or JSON-array Jira project IDs."),
+    ],
+) -> str:
+    """Inspect which workflow schemes are assigned to Jira projects."""
+    jira = await get_jira_fetcher(ctx)
+    associations = jira.get_workflow_scheme_project_associations(
+        _parse_admin_id_list(project_ids, "project_ids") or []
+    )
+    return json.dumps(associations, indent=2, ensure_ascii=False)
+
+
+@jira_mcp.tool(
+    tags={"jira", "read", "toolset:jira_workflow_schemes"},
+    annotations={
+        "title": "Get Required Workflow Scheme Mappings",
+        "readOnlyHint": True,
+    },
+)
+async def get_workflow_scheme_required_mappings(
+    ctx: Context,
+    mapping_payload: Annotated[
+        str,
+        Field(
+            description=(
+                "Official workflow scheme mapping request as a JSON object string."
+            )
+        ),
+    ],
+) -> str:
+    """Calculate status mappings Jira requires before a scheme update."""
+    jira = await get_jira_fetcher(ctx)
+    payload = _parse_admin_json_object(mapping_payload, "mapping_payload")
+    mappings = jira.get_required_workflow_scheme_mappings(payload)
+    return json.dumps(mappings, indent=2, ensure_ascii=False)
+
+
+@jira_mcp.tool(
+    tags={"jira", "write", "jira_admin_write", "toolset:jira_workflow_schemes"},
+    annotations={"title": "Assign Workflow Scheme To Project", "destructiveHint": True},
+)
+@check_write_access
+@check_admin_write_access
+async def assign_workflow_scheme_to_project(
+    ctx: Context,
+    project_id: Annotated[str, Field(description="Classic Jira project ID.")],
+    workflow_scheme_id: Annotated[
+        str, Field(description="Workflow scheme ID to assign to the project.")
+    ],
+) -> str:
+    """Assign and reread a workflow scheme for a classic project.
+
+    Jira only permits this endpoint when the project has no issues. The tool
+    does not attempt to migrate issues or fall back to a different endpoint.
+    """
+    jira = await get_jira_fetcher(ctx)
+    before = jira.get_workflow_scheme_project_associations([project_id])
+    current_scheme_id = _workflow_scheme_id_for_project(before, project_id)
+    if current_scheme_id == workflow_scheme_id:
+        return json.dumps(
+            {
+                "target": f"project:{project_id}",
+                "requested_workflow_scheme_id": workflow_scheme_id,
+                "before_workflow_scheme_id": current_scheme_id,
+                "write_performed": False,
+                "verification": {"verified": True, "reason": "no_op"},
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+
+    apply_response = jira.assign_workflow_scheme_to_project(
+        project_id, workflow_scheme_id
+    )
+    after = jira.get_workflow_scheme_project_associations([project_id])
+    after_scheme_id = _workflow_scheme_id_for_project(after, project_id)
+    return json.dumps(
+        {
+            "target": f"project:{project_id}",
+            "requested_workflow_scheme_id": workflow_scheme_id,
+            "before_workflow_scheme_id": current_scheme_id,
+            "after_workflow_scheme_id": after_scheme_id,
+            "write_performed": True,
+            "apply_response": apply_response,
+            "verification": {
+                "verified": after_scheme_id == workflow_scheme_id,
+                "expected_workflow_scheme_id": workflow_scheme_id,
+                "actual_workflow_scheme_id": after_scheme_id,
+            },
+        },
+        indent=2,
+        ensure_ascii=False,
+    )
+
+
+@jira_mcp.tool(
+    tags={"jira", "read", "toolset:jira_workflow_schemes"},
+    annotations={"title": "Validate Workflow Scheme Update", "readOnlyHint": True},
+)
+async def validate_workflow_scheme_update(
+    ctx: Context,
+    update_payload: Annotated[
+        str,
+        Field(
+            description="Complete versioned workflow scheme payload as a JSON object string."
+        ),
+    ],
+) -> str:
+    """Run local and required-mapping preflight without changing Jira."""
+    jira = await get_jira_fetcher(ctx)
+    candidate = _parse_admin_json_object(update_payload, "update_payload")
+    validate_workflow_scheme_update_payload(candidate)
+    scheme_id = str(candidate.get("id", ""))
+    if not scheme_id:
+        raise ValueError("update_payload.id is required")
+    _require_workflow_version(candidate)
+    _, _, result = _workflow_scheme_update_preflight(jira, candidate, scheme_id)
+    _add_workflow_scheme_mapping_preflight(jira, candidate, result)
+    if "error" not in result:
+        result["validation"] = {
+            "valid": True,
+            "mode": "local_preflight",
+            "official_validation_endpoint": False,
+        }
+        result["verification"] = {
+            "verified": True,
+            "reason": "validate_only",
+            "write_performed": False,
+        }
+    return json.dumps(result, indent=2, ensure_ascii=False)
+
+
+@jira_mcp.tool(
+    tags={"jira", "read", "toolset:jira_workflow_schemes"},
+    annotations={"title": "Get Workflow Scheme Draft", "readOnlyHint": True},
+)
+async def get_workflow_scheme_draft(
+    ctx: Context,
+    scheme_id: Annotated[str, Field(description="Workflow scheme ID.")],
+) -> str:
+    """Read a classic workflow scheme draft without publishing it."""
+    jira = await get_jira_fetcher(ctx)
+    draft = jira.get_workflow_scheme_draft(scheme_id)
+    return json.dumps(draft, indent=2, ensure_ascii=False)
+
+
+@jira_mcp.tool(
+    tags={"jira", "write", "jira_admin_write", "toolset:jira_workflow_schemes"},
+    annotations={"title": "Update Workflow Scheme", "destructiveHint": True},
+)
+@check_write_access
+@check_admin_write_access
+async def update_workflow_scheme(
+    ctx: Context,
+    update_payload: Annotated[
+        str,
+        Field(
+            description="Complete versioned workflow scheme payload as a JSON object string."
+        ),
+    ],
+    validate_only: Annotated[
+        bool,
+        Field(
+            description=(
+                "Run local and required-mapping preflight without applying the "
+                "scheme update."
+            )
+        ),
+    ] = False,
+) -> str:
+    """Apply one versioned workflow scheme update and verify it by rereading."""
+    jira = await get_jira_fetcher(ctx)
+    candidate = _parse_admin_json_object(update_payload, "update_payload")
+    validate_workflow_scheme_update_payload(candidate)
+    scheme_id = str(candidate.get("id", ""))
+    if not scheme_id:
+        raise ValueError("update_payload.id is required")
+    _require_workflow_version(candidate)
+    _, current, result = _workflow_scheme_update_preflight(jira, candidate, scheme_id)
+    if result.get("error") or not result["diff"]:
+        return json.dumps(result, indent=2, ensure_ascii=False)
+    _add_workflow_scheme_mapping_preflight(jira, candidate, result)
+    if result.get("error"):
+        return json.dumps(result, indent=2, ensure_ascii=False)
+    if validate_only:
+        result["validation"] = {
+            "valid": True,
+            "mode": "local_preflight",
+            "official_validation_endpoint": False,
+        }
+        result["verification"] = {
+            "verified": True,
+            "reason": "validate_only",
+            "write_performed": False,
+        }
+        return json.dumps(result, indent=2, ensure_ascii=False)
+
+    apply_response = jira.update_workflow_scheme(candidate)
+    task_id = _task_id_from_response(apply_response)
+    task_result = None
+    if isinstance(task_id, str) and task_id:
+        task_result = jira.wait_for_task(task_id)
+    reread_schemes = jira.read_workflow_schemes(workflow_scheme_ids=[scheme_id])
+    if len(reread_schemes) != 1:
+        raise ValueError(
+            f"Expected one workflow scheme after update, received {len(reread_schemes)}"
+        )
+    reread = jira.workflow_scheme_update_projection(reread_schemes[0])
+    verification_diff = diff_candidate_payload(
+        _without_workflow_versions(reread),
+        _without_workflow_versions(candidate),
+    )
+    result = build_candidate_change_result(
+        scheme_id,
+        current,
+        reread,
+        write_performed=True,
+        verification={"verified": not verification_diff, "diff": verification_diff},
+    )
+    result["apply_response"] = apply_response
+    if task_result is not None:
+        result["task"] = task_result
+    return json.dumps(result, indent=2, ensure_ascii=False)
+
+
+@jira_mcp.tool(
+    tags={"jira", "write", "jira_admin_write", "toolset:jira_workflow_schemes"},
+    annotations={"title": "Create Workflow Scheme Draft", "destructiveHint": True},
+)
+@check_write_access
+@check_admin_write_access
+async def create_workflow_scheme_draft(
+    ctx: Context,
+    scheme_id: Annotated[str, Field(description="Active workflow scheme ID.")],
+) -> str:
+    """Create a separate classic workflow scheme draft."""
+    jira = await get_jira_fetcher(ctx)
+    try:
+        existing = jira.get_workflow_scheme_draft(scheme_id)
+    except HTTPError as error:
+        if not _is_not_found(error):
+            raise
+        existing = None
+    if existing is not None:
+        return json.dumps(
+            {
+                "target": f"workflow-scheme-draft:{scheme_id}",
+                "before": existing,
+                "after": existing,
+                "write_performed": False,
+                "verification": {"verified": True, "reason": "already_exists"},
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+    draft = jira.create_workflow_scheme_draft(scheme_id)
+    reread = jira.get_workflow_scheme_draft(scheme_id)
+    return json.dumps(
+        {
+            "target": f"workflow-scheme-draft:{scheme_id}",
+            "write_performed": True,
+            "apply_response": draft,
+            "after": reread,
+            "verification": {"verified": True},
+        },
+        indent=2,
+        ensure_ascii=False,
+    )
+
+
+@jira_mcp.tool(
+    tags={"jira", "write", "jira_admin_write", "toolset:jira_workflow_schemes"},
+    annotations={"title": "Update Workflow Scheme Draft", "destructiveHint": True},
+)
+@check_write_access
+@check_admin_write_access
+async def update_workflow_scheme_draft(
+    ctx: Context,
+    scheme_id: Annotated[str, Field(description="Workflow scheme ID.")],
+    update_payload: Annotated[
+        str,
+        Field(description="Draft scheme payload as a JSON object string."),
+    ],
+) -> str:
+    """Update a workflow scheme draft without publishing it."""
+    jira = await get_jira_fetcher(ctx)
+    payload = _parse_admin_json_object(update_payload, "update_payload")
+    validate_workflow_scheme_draft_payload(payload)
+    before = jira.get_workflow_scheme_draft(scheme_id)
+    initial = build_candidate_change_result(
+        f"workflow-scheme-draft:{scheme_id}", before, payload
+    )
+    if not initial["diff"]:
+        return json.dumps(initial, indent=2, ensure_ascii=False)
+    updated = jira.update_workflow_scheme_draft(scheme_id, payload)
+    reread = jira.get_workflow_scheme_draft(scheme_id)
+    verification_diff = diff_candidate_payload(reread, payload)
+    result = build_candidate_change_result(
+        f"workflow-scheme-draft:{scheme_id}",
+        before,
+        reread,
+        write_performed=True,
+        verification={"verified": not verification_diff, "diff": verification_diff},
+    )
+    result["apply_response"] = updated
+    return json.dumps(result, indent=2, ensure_ascii=False)
+
+
+@jira_mcp.tool(
+    tags={"jira", "write", "jira_admin_write", "toolset:jira_workflow_schemes"},
+    annotations={"title": "Publish Workflow Scheme Draft", "destructiveHint": True},
+)
+@check_write_access
+@check_admin_write_access
+async def publish_workflow_scheme_draft(
+    ctx: Context,
+    scheme_id: Annotated[str, Field(description="Workflow scheme ID.")],
+    mapping_options: Annotated[
+        str,
+        Field(description="Explicit status-mapping options as a JSON object string."),
+    ],
+    validate_only: Annotated[
+        bool,
+        Field(
+            description=(
+                "Use Jira's official validation-only mode; no draft publication "
+                "is performed."
+            )
+        ),
+    ] = False,
+) -> str:
+    """Publish or validate a workflow scheme draft explicitly."""
+    jira = await get_jira_fetcher(ctx)
+    options = _parse_admin_json_object(mapping_options, "mapping_options")
+    before = jira.get_workflow_scheme_draft(scheme_id)
+    published = jira.publish_workflow_scheme_draft(
+        scheme_id, options, validate_only=validate_only
+    )
+    if validate_only:
+        return json.dumps(
+            {
+                "target": f"workflow-scheme-draft:{scheme_id}",
+                "before": before,
+                "apply_response": published,
+                "write_performed": False,
+                "verification": {
+                    "verified": True,
+                    "reason": "validate_only",
+                },
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+    task_id = _task_id_from_response(published)
+    task_result = jira.wait_for_task(task_id) if task_id else None
+    reread = jira.read_workflow_schemes(workflow_scheme_ids=[scheme_id])
+    active_scheme = reread[0] if len(reread) == 1 else None
+    remaining_draft: dict[str, Any] | None = None
+    try:
+        remaining_draft = jira.get_workflow_scheme_draft(scheme_id)
+    except HTTPError as error:
+        if not _is_not_found(error):
+            raise
+    draft_absent = remaining_draft is None
+    verified = isinstance(active_scheme, dict) and draft_absent
+    result: dict[str, Any] = {
+        "target": f"workflow-scheme-draft:{scheme_id}",
+        "before": before,
+        "write_performed": True,
+        "apply_response": published,
+        "verification": {
+            "verified": verified,
+            "active_scheme": active_scheme,
+            "remaining_draft": remaining_draft,
+            "reason": (
+                "active scheme reread succeeded and the draft no longer exists"
+                if verified
+                else "active scheme reread and draft absence did not prove publication"
+            ),
+        },
+    }
+    if task_result is not None:
+        result["task"] = task_result
+    return json.dumps(result, indent=2, ensure_ascii=False)
+
+
+@jira_mcp.tool(
+    tags={"jira", "read", "toolset:jira_board_settings"},
+    annotations={"title": "List Board Settings", "readOnlyHint": True},
+)
+async def list_board_settings(
+    ctx: Context,
+    board_name: Annotated[
+        str | None, Field(description="Optional board name filter.")
+    ] = None,
+    project_key_or_id: Annotated[
+        str | None, Field(description="Optional project key or ID filter.")
+    ] = None,
+    board_type: Annotated[
+        str | None, Field(description="Optional board type, such as scrum or kanban.")
+    ] = None,
+    start_at: Annotated[int, Field(description="Starting index.", ge=0)] = 0,
+    max_results: Annotated[
+        int, Field(description="Maximum boards.", ge=1, le=100)
+    ] = 50,
+) -> str:
+    """List visible Jira Software boards without changing configuration."""
+    jira = await get_jira_fetcher(ctx)
+    boards = jira.list_board_settings(
+        board_name=board_name,
+        project_key_or_id=project_key_or_id,
+        board_type=board_type,
+        start_at=start_at,
+        max_results=max_results,
+    )
+    return json.dumps(boards, indent=2, ensure_ascii=False)
+
+
+@jira_mcp.tool(
+    tags={"jira", "read", "toolset:jira_board_settings"},
+    annotations={"title": "Get Board", "readOnlyHint": True},
+)
+async def get_board(
+    ctx: Context,
+    board_id: Annotated[int, Field(description="Jira Software board ID.", ge=1)],
+) -> str:
+    """Retrieve one Jira Software board's metadata and location."""
+    jira = await get_jira_fetcher(ctx)
+    return json.dumps(jira.get_board(board_id), indent=2, ensure_ascii=False)
+
+
+@jira_mcp.tool(
+    tags={"jira", "read", "toolset:jira_board_settings"},
+    annotations={"title": "Get Complete Board Settings", "readOnlyHint": True},
+)
+async def get_board_settings(
+    ctx: Context,
+    board_id: Annotated[int, Field(description="Jira Software board ID.", ge=1)],
+) -> str:
+    """Read a board, native configuration, feature states, and projects."""
+    jira = await get_jira_fetcher(ctx)
+    result = {
+        "board": jira.get_board(board_id),
+        "configuration": jira.get_board_configuration(board_id),
+        "features": jira.get_board_features(board_id),
+        "projects": jira.get_board_projects(board_id),
+        "unsupported": [
+            "Native column, WIP, estimation, ranking, and quick-filter definition writes are not exposed by the official board API."
+        ],
+    }
+    return json.dumps(result, indent=2, ensure_ascii=False)
+
+
+@jira_mcp.tool(
+    tags={"jira", "read", "toolset:jira_board_settings"},
+    annotations={"title": "Get Board Configuration", "readOnlyHint": True},
+)
+async def get_board_configuration(
+    ctx: Context,
+    board_id: Annotated[int, Field(description="Jira Software board ID.", ge=1)],
+) -> str:
+    """Inspect board columns, status mappings, WIP constraints, estimation, and ranking."""
+    jira = await get_jira_fetcher(ctx)
+    return json.dumps(
+        jira.get_board_configuration(board_id), indent=2, ensure_ascii=False
+    )
+
+
+@jira_mcp.tool(
+    tags={"jira", "read", "toolset:jira_board_settings"},
+    annotations={"title": "Get Board Features", "readOnlyHint": True},
+)
+async def get_board_features(
+    ctx: Context,
+    board_id: Annotated[int, Field(description="Jira Software board ID.", ge=1)],
+) -> str:
+    """Inspect the feature states Jira exposes for a board."""
+    jira = await get_jira_fetcher(ctx)
+    return json.dumps(jira.get_board_features(board_id), indent=2, ensure_ascii=False)
+
+
+@jira_mcp.tool(
+    tags={"jira", "read", "toolset:jira_board_settings"},
+    annotations={"title": "Get Board Projects", "readOnlyHint": True},
+)
+async def get_board_projects(
+    ctx: Context,
+    board_id: Annotated[int, Field(description="Jira Software board ID.", ge=1)],
+    full: Annotated[
+        bool, Field(description="Use the full static project association view.")
+    ] = False,
+    start_at: Annotated[int, Field(description="Starting index.", ge=0)] = 0,
+    max_results: Annotated[
+        int, Field(description="Maximum projects.", ge=1, le=100)
+    ] = 50,
+) -> str:
+    """Inspect projects associated with a board."""
+    jira = await get_jira_fetcher(ctx)
+    projects = jira.get_board_projects(
+        board_id, full=full, start_at=start_at, max_results=max_results
+    )
+    return json.dumps(projects, indent=2, ensure_ascii=False)
+
+
+@jira_mcp.tool(
+    tags={"jira", "read", "toolset:jira_board_settings"},
+    annotations={"title": "Get Board Quick Filters", "readOnlyHint": True},
+)
+async def get_board_quick_filters(
+    ctx: Context,
+    board_id: Annotated[int, Field(description="Jira Software board ID.", ge=1)],
+    start_at: Annotated[int, Field(description="Starting index.", ge=0)] = 0,
+    max_results: Annotated[
+        int, Field(description="Maximum quick filters.", ge=1, le=100)
+    ] = 50,
+) -> str:
+    """Inspect board quick filters; their definitions are not writable here."""
+    jira = await get_jira_fetcher(ctx)
+    filters = jira.get_board_quick_filters(
+        board_id, start_at=start_at, max_results=max_results
+    )
+    return json.dumps(filters, indent=2, ensure_ascii=False)
+
+
+@jira_mcp.tool(
+    tags={"jira", "read", "toolset:jira_board_settings"},
+    annotations={"title": "Get Board Property Keys", "readOnlyHint": True},
+)
+async def get_board_property_keys(
+    ctx: Context,
+    board_id: Annotated[int, Field(description="Jira Software board ID.", ge=1)],
+) -> str:
+    """List custom property keys stored on a board."""
+    jira = await get_jira_fetcher(ctx)
+    return json.dumps(
+        jira.get_board_property_keys(board_id), indent=2, ensure_ascii=False
+    )
+
+
+@jira_mcp.tool(
+    tags={"jira", "read", "toolset:jira_board_settings"},
+    annotations={"title": "Get Board Property", "readOnlyHint": True},
+)
+async def get_board_property(
+    ctx: Context,
+    board_id: Annotated[int, Field(description="Jira Software board ID.", ge=1)],
+    property_key: Annotated[str, Field(description="Custom board property key.")],
+) -> str:
+    """Read one custom board property."""
+    jira = await get_jira_fetcher(ctx)
+    return json.dumps(
+        jira.get_board_property(board_id, property_key), indent=2, ensure_ascii=False
+    )
+
+
+def _find_feature_entry(
+    response: dict[str, Any], feature: str, *, board: bool
+) -> dict[str, Any] | None:
+    """Find a board or project feature by its official response key."""
+    entries = response.get("features", [])
+    if not isinstance(entries, list):
+        return None
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        entry_keys = (
+            ("boardFeature", "feature", "featureKey")
+            if board
+            else ("feature", "featureKey", "boardFeature")
+        )
+        if any(str(entry.get(entry_key)) == feature for entry_key in entry_keys):
+            return entry
+    return None
+
+
+def _is_not_found(error: HTTPError) -> bool:
+    """Return whether an Atlassian HTTP error is a 404."""
+    return getattr(error.response, "status_code", None) == 404
+
+
+@jira_mcp.tool(
+    tags={"jira", "write", "jira_admin_write", "toolset:jira_board_settings"},
+    annotations={"title": "Toggle Board Feature", "destructiveHint": True},
+)
+@check_write_access
+@check_admin_write_access
+async def toggle_board_feature(
+    ctx: Context,
+    board_id: Annotated[int, Field(description="Jira Software board ID.", ge=1)],
+    feature: Annotated[str, Field(description="Official board feature key.")],
+    enabling: Annotated[bool, Field(description="Whether to enable the feature.")],
+) -> str:
+    """Toggle a supported board feature with reread verification."""
+    jira = await get_jira_fetcher(ctx)
+    before_response = jira.get_board_features(board_id)
+    before = _find_feature_entry(before_response, feature, board=True)
+    if before is None:
+        raise ValueError(
+            f"Board feature {feature!r} is not exposed by Jira for this board; no write was attempted"
+        )
+    desired_state = "ENABLED" if enabling else "DISABLED"
+    if str(before.get("state", "")).upper() == desired_state:
+        return json.dumps(
+            {
+                "target": f"board:{board_id}:feature:{feature}",
+                "before": before,
+                "after": before,
+                "write_performed": False,
+                "verification": {"verified": True, "reason": "no_op"},
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+    if before.get("toggleLocked") is True:
+        raise ValueError(
+            f"Board feature {feature!r} is toggle-locked by Jira; no write was attempted"
+        )
+    apply_response = jira.toggle_board_feature(board_id, feature, enabling=enabling)
+    after_response = jira.get_board_features(board_id)
+    after = _find_feature_entry(after_response, feature, board=True)
+    verified = (
+        after is not None and str(after.get("state", "")).upper() == desired_state
+    )
+    return json.dumps(
+        {
+            "target": f"board:{board_id}:feature:{feature}",
+            "before": before,
+            "after": after,
+            "write_performed": True,
+            "apply_response": apply_response,
+            "verification": {"verified": verified, "expected_state": desired_state},
+        },
+        indent=2,
+        ensure_ascii=False,
+    )
+
+
+@jira_mcp.tool(
+    tags={"jira", "write", "jira_admin_write", "toolset:jira_board_settings"},
+    annotations={"title": "Set Board Property", "destructiveHint": True},
+)
+@check_write_access
+@check_admin_write_access
+async def set_board_property(
+    ctx: Context,
+    board_id: Annotated[int, Field(description="Jira Software board ID.", ge=1)],
+    property_key: Annotated[str, Field(description="Custom board property key.")],
+    value: Annotated[str, Field(description="Property value as a JSON value string.")],
+) -> str:
+    """Set a custom board property with no-op detection and reread verification."""
+    jira = await get_jira_fetcher(ctx)
+    candidate = _parse_admin_json_value(value, "value")
+    serialized_candidate = json.dumps(
+        candidate, ensure_ascii=False, separators=(",", ":")
+    ).encode("utf-8")
+    if len(serialized_candidate) > 32768:
+        raise ValueError("value exceeds Jira's 32768-byte board property limit")
+    try:
+        current_response = jira.get_board_property(board_id, property_key)
+    except HTTPError as error:
+        if not _is_not_found(error):
+            raise
+        current_response = None
+    current = current_response.get("value") if current_response else None
+    if current_response is not None and current == candidate:
+        return json.dumps(
+            {
+                "target": f"board:{board_id}:property:{property_key}",
+                "before": current,
+                "after": current,
+                "write_performed": False,
+                "verification": {"verified": True, "reason": "no_op"},
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+    apply_response = jira.set_board_property(board_id, property_key, candidate)
+    reread = jira.get_board_property(board_id, property_key)
+    actual = reread.get("value")
+    return json.dumps(
+        {
+            "target": f"board:{board_id}:property:{property_key}",
+            "before": current,
+            "after": actual,
+            "write_performed": True,
+            "apply_response": apply_response,
+            "verification": {"verified": actual == candidate},
+        },
+        indent=2,
+        ensure_ascii=False,
+    )
+
+
+@jira_mcp.tool(
+    tags={"jira", "write", "jira_admin_write", "toolset:jira_board_settings"},
+    annotations={"title": "Delete Board Property", "destructiveHint": True},
+)
+@check_write_access
+@check_admin_write_access
+async def delete_board_property(
+    ctx: Context,
+    board_id: Annotated[int, Field(description="Jira Software board ID.", ge=1)],
+    property_key: Annotated[str, Field(description="Custom board property key.")],
+) -> str:
+    """Delete a custom board property and verify that it is gone."""
+    jira = await get_jira_fetcher(ctx)
+    try:
+        before = jira.get_board_property(board_id, property_key)
+    except HTTPError as error:
+        if not _is_not_found(error):
+            raise
+        return json.dumps(
+            {
+                "target": f"board:{board_id}:property:{property_key}",
+                "write_performed": False,
+                "verification": {"verified": True, "reason": "no_op"},
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+    apply_response = jira.delete_board_property(board_id, property_key)
+    try:
+        jira.get_board_property(board_id, property_key)
+    except HTTPError as error:
+        if not _is_not_found(error):
+            raise
+        verified = True
+    else:
+        verified = False
+    return json.dumps(
+        {
+            "target": f"board:{board_id}:property:{property_key}",
+            "before": before,
+            "after": None,
+            "write_performed": True,
+            "apply_response": apply_response,
+            "verification": {"verified": verified},
+        },
+        indent=2,
+        ensure_ascii=False,
+    )
+
+
+@jira_mcp.tool(
+    tags={"jira", "read", "toolset:jira_project_admin"},
+    annotations={"title": "Get Project Administration", "readOnlyHint": True},
+)
+async def get_project_administration(
+    ctx: Context,
+    project_id_or_key: Annotated[str, Field(description="Jira project ID or key.")],
+    expand: Annotated[
+        str | None, Field(description="Optional comma-separated project expansions.")
+    ] = None,
+) -> str:
+    """Inspect a complete Jira Cloud project configuration snapshot."""
+    jira = await get_jira_fetcher(ctx)
+    project = jira.get_project_administration(project_id_or_key, expand=expand)
+    return json.dumps(project, indent=2, ensure_ascii=False)
+
+
+@jira_mcp.tool(
+    tags={"jira", "read", "toolset:jira_project_admin"},
+    annotations={"title": "Get Project Features", "readOnlyHint": True},
+)
+async def get_project_features(
+    ctx: Context,
+    project_id_or_key: Annotated[str, Field(description="Jira project ID or key.")],
+) -> str:
+    """Inspect Jira Software project feature states."""
+    jira = await get_jira_fetcher(ctx)
+    return json.dumps(
+        jira.get_project_features(project_id_or_key), indent=2, ensure_ascii=False
+    )
+
+
+@jira_mcp.tool(
+    tags={"jira", "read", "toolset:jira_project_admin"},
+    annotations={"title": "Get Project Statuses", "readOnlyHint": True},
+)
+async def get_project_statuses(
+    ctx: Context,
+    project_id_or_key: Annotated[str, Field(description="Jira project ID or key.")],
+) -> str:
+    """Inspect status/workflow mappings exposed for a project."""
+    jira = await get_jira_fetcher(ctx)
+    return json.dumps(
+        jira.get_project_statuses(project_id_or_key), indent=2, ensure_ascii=False
+    )
+
+
+@jira_mcp.tool(
+    tags={"jira", "read", "toolset:jira_project_admin"},
+    annotations={"title": "Get Project Property Keys", "readOnlyHint": True},
+)
+async def get_project_property_keys(
+    ctx: Context,
+    project_id_or_key: Annotated[str, Field(description="Jira project ID or key.")],
+) -> str:
+    """List custom property keys stored on a project."""
+    jira = await get_jira_fetcher(ctx)
+    return json.dumps(
+        jira.get_project_property_keys(project_id_or_key),
+        indent=2,
+        ensure_ascii=False,
+    )
+
+
+@jira_mcp.tool(
+    tags={"jira", "read", "toolset:jira_project_admin"},
+    annotations={"title": "Get Project Property", "readOnlyHint": True},
+)
+async def get_project_property(
+    ctx: Context,
+    project_id_or_key: Annotated[str, Field(description="Jira project ID or key.")],
+    property_key: Annotated[str, Field(description="Custom project property key.")],
+) -> str:
+    """Read one custom project property."""
+    jira = await get_jira_fetcher(ctx)
+    return json.dumps(
+        jira.get_project_property(project_id_or_key, property_key),
+        indent=2,
+        ensure_ascii=False,
+    )
+
+
+@jira_mcp.tool(
+    tags={"jira", "write", "jira_admin_write", "toolset:jira_project_admin"},
+    annotations={"title": "Set Project Feature State", "destructiveHint": True},
+)
+@check_write_access
+@check_admin_write_access
+async def set_project_feature_state(
+    ctx: Context,
+    project_id_or_key: Annotated[str, Field(description="Jira project ID or key.")],
+    feature_key: Annotated[str, Field(description="Official project feature key.")],
+    state: Annotated[str, Field(description="ENABLED or DISABLED.")],
+) -> str:
+    """Set a supported project feature with no-op detection and verification."""
+    jira = await get_jira_fetcher(ctx)
+    desired_state = state.upper()
+    before_response = jira.get_project_features(project_id_or_key)
+    before = _find_feature_entry(before_response, feature_key, board=False)
+    if before is None:
+        raise ValueError(
+            f"Project feature {feature_key!r} is not exposed by Jira; no write was attempted"
+        )
+    if str(before.get("state", "")).upper() == desired_state:
+        return json.dumps(
+            {
+                "target": f"project:{project_id_or_key}:feature:{feature_key}",
+                "before": before,
+                "after": before,
+                "write_performed": False,
+                "verification": {"verified": True, "reason": "no_op"},
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+    apply_response = jira.set_project_feature_state(
+        project_id_or_key, feature_key, desired_state
+    )
+    after_response = jira.get_project_features(project_id_or_key)
+    after = _find_feature_entry(after_response, feature_key, board=False)
+    return json.dumps(
+        {
+            "target": f"project:{project_id_or_key}:feature:{feature_key}",
+            "before": before,
+            "after": after,
+            "write_performed": True,
+            "apply_response": apply_response,
+            "verification": {
+                "verified": after is not None
+                and str(after.get("state", "")).upper() == desired_state,
+                "expected_state": desired_state,
+            },
+        },
+        indent=2,
+        ensure_ascii=False,
+    )
+
+
+@jira_mcp.tool(
+    tags={"jira", "write", "jira_admin_write", "toolset:jira_project_admin"},
+    annotations={"title": "Set Project Property", "destructiveHint": True},
+)
+@check_write_access
+@check_admin_write_access
+async def set_project_property(
+    ctx: Context,
+    project_id_or_key: Annotated[str, Field(description="Jira project ID or key.")],
+    property_key: Annotated[str, Field(description="Custom project property key.")],
+    value: Annotated[str, Field(description="Property value as a JSON value string.")],
+) -> str:
+    """Set a custom project property with no-op detection and verification."""
+    jira = await get_jira_fetcher(ctx)
+    candidate = _parse_admin_json_value(value, "value")
+    try:
+        current_response = jira.get_project_property(project_id_or_key, property_key)
+    except HTTPError as error:
+        if not _is_not_found(error):
+            raise
+        current_response = None
+    current = current_response.get("value") if current_response else None
+    if current_response is not None and current == candidate:
+        return json.dumps(
+            {
+                "target": f"project:{project_id_or_key}:property:{property_key}",
+                "before": current,
+                "after": current,
+                "write_performed": False,
+                "verification": {"verified": True, "reason": "no_op"},
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+    apply_response = jira.set_project_property(
+        project_id_or_key, property_key, candidate
+    )
+    reread = jira.get_project_property(project_id_or_key, property_key)
+    actual = reread.get("value")
+    return json.dumps(
+        {
+            "target": f"project:{project_id_or_key}:property:{property_key}",
+            "before": current,
+            "after": actual,
+            "write_performed": True,
+            "apply_response": apply_response,
+            "verification": {"verified": actual == candidate},
+        },
+        indent=2,
+        ensure_ascii=False,
+    )
+
+
+@jira_mcp.tool(
+    tags={"jira", "write", "jira_admin_write", "toolset:jira_project_admin"},
+    annotations={"title": "Delete Project Property", "destructiveHint": True},
+)
+@check_write_access
+@check_admin_write_access
+async def delete_project_property(
+    ctx: Context,
+    project_id_or_key: Annotated[str, Field(description="Jira project ID or key.")],
+    property_key: Annotated[str, Field(description="Custom project property key.")],
+) -> str:
+    """Delete a custom project property and verify that it is gone."""
+    jira = await get_jira_fetcher(ctx)
+    try:
+        before = jira.get_project_property(project_id_or_key, property_key)
+    except HTTPError as error:
+        if not _is_not_found(error):
+            raise
+        return json.dumps(
+            {
+                "target": f"project:{project_id_or_key}:property:{property_key}",
+                "write_performed": False,
+                "verification": {"verified": True, "reason": "no_op"},
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+    apply_response = jira.delete_project_property(project_id_or_key, property_key)
+    try:
+        jira.get_project_property(project_id_or_key, property_key)
+    except HTTPError as error:
+        if not _is_not_found(error):
+            raise
+        verified = True
+    else:
+        verified = False
+    return json.dumps(
+        {
+            "target": f"project:{project_id_or_key}:property:{property_key}",
+            "before": before,
+            "after": None,
+            "write_performed": True,
+            "apply_response": apply_response,
+            "verification": {"verified": verified},
+        },
+        indent=2,
+        ensure_ascii=False,
+    )
+
+
+@jira_mcp.tool(
+    tags={"jira", "read", "toolset:jira_agile_governance"},
+    annotations={"title": "Inspect Agile Governance", "readOnlyHint": True},
+)
+async def inspect_agile_governance(
+    ctx: Context,
+    board_id: Annotated[int, Field(description="Jira Software board ID.", ge=1)],
+    workflow_id: Annotated[
+        str | None,
+        Field(description="Optional workflow ID to compare with board mappings."),
+    ] = None,
+) -> str:
+    """Run read-only board/workflow alignment checks for Agile governance."""
+    jira = await get_jira_fetcher(ctx)
+    board_configuration = jira.get_board_configuration(board_id)
+    workflow = (
+        jira.get_workflow(workflow_id=workflow_id, workflow_name=None)
+        if workflow_id
+        else None
+    )
+    result = evaluate_board_governance(board_configuration, workflow)
+    result["board_id"] = board_id
+    if workflow_id:
+        result["workflow_id"] = workflow_id
+    return json.dumps(result, indent=2, ensure_ascii=False)
 
 
 @jira_mcp.tool(

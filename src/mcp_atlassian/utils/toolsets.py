@@ -1,6 +1,6 @@
 """Toolset definitions and filtering utilities for MCP Atlassian.
 
-Groups 98 tools into 25 named toolsets controlled via the TOOLSETS env var.
+Groups Jira and Confluence tools into named toolsets controlled via TOOLSETS.
 Supports 'all', 'default', and comma-separated toolset names.
 """
 
@@ -22,7 +22,7 @@ class ToolsetDefinition:
     default: bool
 
 
-# --- Jira toolsets (16) ---
+# --- Jira toolsets (21) ---
 
 JIRA_TOOLSETS: dict[str, ToolsetDefinition] = {
     "jira_issues": ToolsetDefinition(
@@ -44,6 +44,31 @@ JIRA_TOOLSETS: dict[str, ToolsetDefinition] = {
         name="jira_transitions",
         description="Workflow transition operations",
         default=True,
+    ),
+    "jira_workflows": ToolsetDefinition(
+        name="jira_workflows",
+        description="Workflow definition inspection, validation, and administration",
+        default=False,
+    ),
+    "jira_workflow_schemes": ToolsetDefinition(
+        name="jira_workflow_schemes",
+        description="Workflow scheme mappings, drafts, and administration",
+        default=False,
+    ),
+    "jira_board_settings": ToolsetDefinition(
+        name="jira_board_settings",
+        description="Board configuration inspection and supported settings",
+        default=False,
+    ),
+    "jira_project_admin": ToolsetDefinition(
+        name="jira_project_admin",
+        description="Project setup, features, and typed properties",
+        default=False,
+    ),
+    "jira_agile_governance": ToolsetDefinition(
+        name="jira_agile_governance",
+        description="Read-only board, workflow, and Agile policy checks",
+        default=False,
     ),
     "jira_projects": ToolsetDefinition(
         name="jira_projects",
@@ -172,7 +197,7 @@ DEFAULT_TOOLSETS: set[str] = {
 def get_enabled_toolsets() -> set[str]:
     """Parse the TOOLSETS env var into a set of enabled toolset names.
 
-    Supports keywords 'all' (all 25 toolsets) and 'default' (6 defaults),
+    Supports keywords 'all' (all toolsets) and 'default' (6 defaults),
     plus comma-separated specific toolset names. Case-insensitive for keywords.
 
     When TOOLSETS is unset or empty, returns all toolsets with a deprecation
@@ -185,9 +210,9 @@ def get_enabled_toolsets() -> set[str]:
         names are given, returns an empty set (fail-closed).
 
     Examples:
-        TOOLSETS unset -> all 25 toolsets (with deprecation warning)
-        TOOLSETS="" -> all 25 toolsets (with deprecation warning)
-        TOOLSETS="all" -> all 25 names
+        TOOLSETS unset -> all toolsets (with deprecation warning)
+        TOOLSETS="" -> all toolsets (with deprecation warning)
+        TOOLSETS="all" -> all names
         TOOLSETS="default" -> 6 default names
         TOOLSETS="default,jira_agile" -> defaults + jira_agile
         TOOLSETS="typo_name" -> set() (fail-closed)

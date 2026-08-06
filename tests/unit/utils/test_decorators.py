@@ -10,6 +10,7 @@ from requests.exceptions import HTTPError
 
 from mcp_atlassian.exceptions import MCPAtlassianAuthenticationError
 from mcp_atlassian.utils.decorators import (
+    check_admin_write_access,
     check_write_access,
     deprecated_tool,
     handle_auth_errors,
@@ -18,10 +19,12 @@ from mcp_atlassian.utils.decorators import (
 
 
 class DummyContext:
-    def __init__(self, read_only):
+    def __init__(self, read_only, *, admin_write_enabled=False):
         self.request_context = MagicMock()
         self.request_context.lifespan_context = {
-            "app_lifespan_context": MagicMock(read_only=read_only)
+            "app_lifespan_context": MagicMock(
+                read_only=read_only, admin_write_enabled=admin_write_enabled
+            )
         }
 
 
@@ -46,6 +49,28 @@ async def test_check_write_access_allows_in_writable():
     ctx = DummyContext(read_only=False)
     result = await dummy_tool(ctx, 4)
     assert result == 8
+
+
+@pytest.mark.asyncio
+async def test_check_admin_write_access_blocks_when_disabled():
+    @check_admin_write_access
+    async def dummy_admin_tool(ctx):
+        return "updated"
+
+    with pytest.raises(ToolError, match="administration write access"):
+        await dummy_admin_tool(DummyContext(read_only=False, admin_write_enabled=False))
+
+
+@pytest.mark.asyncio
+async def test_check_admin_write_access_allows_when_enabled():
+    @check_admin_write_access
+    async def dummy_admin_tool(ctx):
+        return "updated"
+
+    result = await dummy_admin_tool(
+        DummyContext(read_only=False, admin_write_enabled=True)
+    )
+    assert result == "updated"
 
 
 @pytest.mark.asyncio
