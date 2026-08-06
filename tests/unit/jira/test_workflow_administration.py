@@ -124,6 +124,25 @@ def test_list_workflows_follows_next_page_token(
     ]
 
 
+def test_list_workflows_marks_natural_end_after_following_pages(
+    workflow_mixin: WorkflowAdministrationMixin,
+) -> None:
+    """Aggregated pagination must clear stale continuation metadata."""
+    workflow_mixin.jira.get.side_effect = [
+        {
+            "values": [{"id": "workflow-1"}],
+            "nextPage": "https://test.atlassian.net/rest/api/3/workflows/search?startAt=1&maxResults=50",
+        },
+        {"values": [{"id": "workflow-2"}], "isLast": True},
+    ]
+
+    result = workflow_mixin.list_workflows()
+
+    assert result["values"] == [{"id": "workflow-1"}, {"id": "workflow-2"}]
+    assert result["isLast"] is True
+    assert "nextPage" not in result
+
+
 def test_get_workflow_uses_bulk_get_by_id(
     workflow_mixin: WorkflowAdministrationMixin,
 ) -> None:

@@ -106,7 +106,8 @@ def evaluate_board_governance(
 
     if workflow is not None:
         workflow_statuses: set[str] = set()
-        for status in workflow.get("statuses", []):
+        raw_statuses = workflow.get("statuses")
+        for status in raw_statuses if isinstance(raw_statuses, list) else []:
             if not isinstance(status, dict):
                 continue
             status_reference = status.get("statusReference")
@@ -125,7 +126,8 @@ def evaluate_board_governance(
                     "details": {"statusId": status_id},
                 }
             )
-        for transition in workflow.get("transitions", []):
+        raw_transitions = workflow.get("transitions")
+        for transition in raw_transitions if isinstance(raw_transitions, list) else []:
             if not isinstance(transition, dict):
                 continue
             target = transition.get("toStatusReference")

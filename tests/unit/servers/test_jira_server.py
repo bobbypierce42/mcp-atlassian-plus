@@ -1208,6 +1208,34 @@ async def test_workflow_scheme_update_rereads_and_verifies(
 
 
 @pytest.mark.anyio
+async def test_workflow_scheme_update_reports_unverified_reread(
+    jira_client, mock_jira_fetcher
+):
+    """An accepted scheme write remains explicitly unverified on incomplete reread."""
+    before = {
+        "id": "scheme-1",
+        "name": "Delivery scheme",
+        "description": "Original",
+        "version": {"id": "scheme-version-1", "versionNumber": 1},
+        "workflowsForIssueTypes": [],
+    }
+    candidate = {**before, "description": "Updated"}
+    mock_jira_fetcher.read_workflow_schemes.side_effect = [[before], []]
+    mock_jira_fetcher.workflow_scheme_update_projection.return_value = before
+    mock_jira_fetcher.update_workflow_scheme.return_value = {"updated": True}
+
+    response = await jira_client.call_tool(
+        "jira_update_workflow_scheme",
+        {"update_payload": json.dumps(candidate)},
+    )
+
+    content = json.loads(response.content[0].text)
+    assert content["write_performed"] is True
+    assert content["verification"]["verified"] is False
+    assert "reread returned 0 schemes" in content["verification"]["reason"]
+
+
+@pytest.mark.anyio
 async def test_validate_workflow_scheme_update_is_non_mutating(
     jira_client, mock_jira_fetcher
 ):
@@ -1302,6 +1330,25 @@ async def test_create_workflow_scheme_draft_noop_makes_no_write(
     assert content["write_performed"] is False
     assert content["verification"]["reason"] == "already_exists"
     mock_jira_fetcher.create_workflow_scheme_draft.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_create_workflow_scheme_draft_reports_failed_reread(
+    jira_client, mock_jira_fetcher
+):
+    """Draft creation must not claim verification when Jira returns no draft."""
+    not_found = HTTPError("draft not found")
+    not_found.response = MagicMock(status_code=404)
+    mock_jira_fetcher.get_workflow_scheme_draft.side_effect = [not_found, {}]
+    mock_jira_fetcher.create_workflow_scheme_draft.return_value = {"created": True}
+
+    response = await jira_client.call_tool(
+        "jira_create_workflow_scheme_draft", {"scheme_id": "scheme-1"}
+    )
+
+    content = json.loads(response.content[0].text)
+    assert content["write_performed"] is True
+    assert content["verification"]["verified"] is False
 
 
 @pytest.mark.anyio
@@ -1458,6 +1505,14 @@ def test_workflow_scheme_project_ids_must_be_a_list() -> None:
         )
         is None
     )
+
+
+def test_task_id_extraction_requires_a_task_response() -> None:
+    """Ordinary Jira responses with an ID must not trigger task polling."""
+    from src.mcp_atlassian.servers.jira import _task_id_from_response
+
+    assert _task_id_from_response({"id": "scheme-1", "status": "ACTIVE"}) is None
+    assert _task_id_from_response({"id": "task-1", "status": "ENQUEUED"}) == "task-1"
 
 
 @pytest.mark.anyio
@@ -1633,6 +1688,25 @@ async def test_set_project_feature_state_rereads_and_verifies(
     mock_jira_fetcher.set_project_feature_state.assert_called_once_with(
         "PROJ", "jsw.classic.backlog", "ENABLED"
     )
+
+
+@pytest.mark.anyio
+async def test_set_project_feature_state_rejects_unknown_state(
+    jira_client, mock_jira_fetcher
+):
+    """Project feature writes validate their finite state vocabulary locally."""
+    with pytest.raises(ToolError, match="ENABLED or DISABLED"):
+        await jira_client.call_tool(
+            "jira_set_project_feature_state",
+            {
+                "project_id_or_key": "PROJ",
+                "feature_key": "jsw.classic.backlog",
+                "state": "ON",
+            },
+        )
+
+    mock_jira_fetcher.get_project_features.assert_not_called()
+    mock_jira_fetcher.set_project_feature_state.assert_not_called()
 
 
 @pytest.mark.anyio

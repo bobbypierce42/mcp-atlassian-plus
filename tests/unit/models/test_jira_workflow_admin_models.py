@@ -3,6 +3,7 @@
 from mcp_atlassian.models.jira import (
     JiraWorkflowCapabilities,
     JiraWorkflowDefinition,
+    JiraWorkflowReadResponse,
     JiraWorkflowValidationResult,
 )
 
@@ -73,3 +74,10 @@ def test_validation_result_preserves_errors_warnings_and_raw_fields() -> None:
     result = JiraWorkflowValidationResult.from_api_response(payload)
 
     assert result.to_simplified_dict() == payload
+
+
+def test_workflow_read_response_includes_default_empty_collections() -> None:
+    """Empty official workflow envelopes retain their declared collections."""
+    result = JiraWorkflowReadResponse.from_api_response({})
+
+    assert result.to_simplified_dict() == {"statuses": [], "workflows": []}

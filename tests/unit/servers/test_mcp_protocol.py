@@ -1241,6 +1241,7 @@ class TestMCPProtocolIntegration:
             enabled_toolsets={"jira_workflows"},
         )
         request_context = MagicMock()
+        request_context.request = None
         request_context.lifespan_context = {"app_lifespan_context": app_context}
         atlassian_mcp_server._mcp_server = MagicMock()
         atlassian_mcp_server._mcp_server.request_context = request_context
@@ -1291,6 +1292,7 @@ class TestMCPProtocolIntegration:
             enabled_toolsets={"jira_workflows"},
         )
         request_context = MagicMock()
+        request_context.request = None
         request_context.lifespan_context = {"app_lifespan_context": app_context}
         atlassian_mcp_server._mcp_server = MagicMock()
         atlassian_mcp_server._mcp_server.request_context = request_context

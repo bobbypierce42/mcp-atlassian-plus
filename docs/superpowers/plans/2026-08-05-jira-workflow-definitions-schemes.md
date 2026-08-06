@@ -121,7 +121,7 @@ committed locally; nothing has been pushed or published.
   `JiraWorkflowTransition`, `JiraWorkflowCapabilities`, `JiraWorkflowScheme`,
   `JiraWorkflowValidationResult`, and `JiraWorkflowChangeResult` models.
 
-- [ ] **Step 1: Write failing model tests**
+- [x] **Step 1: Write failing model tests**
 
   Test that a fixture containing a transition with `conditions`, `validators`,
   `actions`, `triggers`, `properties`, and an unknown nested rule field can be
@@ -129,7 +129,7 @@ committed locally; nothing has been pushed or published.
   version numbers survive round-trip. Test that a validation response preserves
   errors, warnings, element references, and raw response data.
 
-- [ ] **Step 2: Run the model tests and verify the expected missing-model failure**
+- [x] **Step 2: Run the model tests and verify the expected missing-model failure**
 
   Run:
 
@@ -139,18 +139,18 @@ committed locally; nothing has been pushed or published.
 
   Expected: collection errors because the new model modules do not yet exist.
 
-- [ ] **Step 3: Implement models with controlled extra-field preservation**
+- [x] **Step 3: Implement models with controlled extra-field preservation**
 
   Use Pydantic v2 `ConfigDict(extra="allow")` for graph elements and retain a
   raw dictionary for nested rule configurations. Keep `JiraTransition` unchanged.
   `from_api_response()` must accept the API's camelCase keys and
   `to_simplified_dict()` must return JSON-compatible values.
 
-- [ ] **Step 4: Run the model tests**
+- [x] **Step 4: Run the model tests**
 
   Run the same command and verify all model tests pass.
 
-- [ ] **Step 5: Run the existing workflow model regression test**
+- [x] **Step 5: Run the existing workflow model regression test**
 
   Run:
 
@@ -174,7 +174,7 @@ committed locally; nothing has been pushed or published.
   - `workflow_hash(payload: Mapping[str, Any]) -> str`
   - `build_change_result(...) -> dict[str, Any]`
 
-- [ ] **Step 1: Write failing normalization and diff tests**
+- [x] **Step 1: Write failing normalization and diff tests**
 
   Cover these cases:
 
@@ -188,26 +188,26 @@ committed locally; nothing has been pushed or published.
 
   The tests must assert real returned values, not only mock calls.
 
-- [ ] **Step 2: Run the tests and verify they fail for missing helpers**
+- [x] **Step 2: Run the tests and verify they fail for missing helpers**
 
   ```bash
   uv run pytest tests/unit/jira/test_workflow_change_control.py -q
   ```
 
-- [ ] **Step 3: Implement canonical normalization**
+- [x] **Step 3: Implement canonical normalization**
 
   Recursively sort object keys, normalize only explicitly unordered collections,
   preserve graph/list order for statuses, transitions, actions, validators,
   conditions, and triggers, and serialize with stable JSON separators before
   hashing.
 
-- [ ] **Step 4: Implement JSON-path-like add/remove/replace diffs**
+- [x] **Step 4: Implement JSON-path-like add/remove/replace diffs**
 
   Return stable operations with `path`, `operation`, `before`, and `after`.
   Include counts for additions, removals, and replacements. Return an explicit
   `write_performed: false` change result for an empty diff.
 
-- [ ] **Step 5: Run the tests and verify they pass**
+- [x] **Step 5: Run the tests and verify they pass**
 
   Run the same focused command and verify all normalization/diff tests pass.
 
@@ -229,7 +229,7 @@ committed locally; nothing has been pushed or published.
   - `validate_workflow_update(payload, validation_levels)`
   - `apply_workflow_update(payload)`
 
-- [ ] **Step 1: Write failing HTTP payload tests**
+- [x] **Step 1: Write failing HTTP payload tests**
 
   Assert that the mixin calls the v3 resource URL and sends exact JSON bodies:
 
@@ -243,36 +243,36 @@ committed locally; nothing has been pushed or published.
   409 propagation, and that the existing `_post_api3` issue-transition payload
   remains unchanged.
 
-- [ ] **Step 2: Run the tests and verify the missing mixin failure**
+- [x] **Step 2: Run the tests and verify the missing mixin failure**
 
   ```bash
   uv run pytest tests/unit/jira/test_workflow_administration.py -q
   ```
 
-- [ ] **Step 3: Add `_get_api3` without changing existing v2 helpers**
+- [x] **Step 3: Add `_get_api3` without changing existing v2 helpers**
 
   Build the URL through `self.jira.resource_url(resource, api_version="3")` and
   call the existing Jira client. Keep pagination local to workflow search so the
   existing Cloud-only `get_paged()` behavior is not changed globally.
 
-- [ ] **Step 4: Implement read operations**
+- [x] **Step 4: Implement read operations**
 
   Return raw dictionaries for complete exports and typed models for structured
   responses. Do not simplify away graph fields.
 
-- [ ] **Step 5: Implement preview and validation**
+- [x] **Step 5: Implement preview and validation**
 
   Reject non-dictionary or incomplete candidate payloads before making a request.
   Use the official validation endpoint for dry-run behavior and return a typed
   validation result.
 
-- [ ] **Step 6: Implement apply as a low-level operation**
+- [x] **Step 6: Implement apply as a low-level operation**
 
   Send only a validated, non-empty candidate payload. Let the caller provide the
   expected workflow version and preserve Jira's conflict response rather than
   retrying a stale write.
 
-- [ ] **Step 7: Run the focused tests and the existing transition tests**
+- [x] **Step 7: Run the focused tests and the existing transition tests**
 
   ```bash
   uv run pytest tests/unit/jira/test_workflow_administration.py tests/unit/jira/test_transitions.py -q
@@ -294,42 +294,42 @@ committed locally; nothing has been pushed or published.
   - `create_workflow_scheme_draft(scheme_id)`
   - `publish_workflow_scheme_draft(scheme_id, mapping_options)`
 
-- [ ] **Step 1: Write failing scheme HTTP tests**
+- [x] **Step 1: Write failing scheme HTTP tests**
 
   Cover exact bodies for bulk reads, project associations, scheme updates, draft
   creation, and publishing. Cover 403, 409, a 303 task response, and a reread
   after update. Assert that no apply method is called for an empty candidate diff.
 
-- [ ] **Step 2: Run the tests and verify the missing mixin failure**
+- [x] **Step 2: Run the tests and verify the missing mixin failure**
 
   ```bash
   uv run pytest tests/unit/jira/test_workflow_schemes.py -q
   ```
 
-- [ ] **Step 3: Implement scheme reads and association reads**
+- [x] **Step 3: Implement scheme reads and association reads**
 
   Use `POST /rest/api/3/workflowscheme/read` for bulk retrieval and
   `GET /rest/api/3/workflowscheme/project` for associations. Preserve workflow
   version and status-mapping fields.
 
-- [ ] **Step 4: Implement the newer scheme update path**
+- [x] **Step 4: Implement the newer scheme update path**
 
   Send `POST /rest/api/3/workflowscheme/update` only after candidate validation
   and a non-empty diff. Return a task reference when Jira responds with an
   asynchronous operation.
 
-- [ ] **Step 5: Implement classic draft/publish operations**
+- [x] **Step 5: Implement classic draft/publish operations**
 
   Keep draft creation, draft mutation, and publish as distinct operations. Do not
   automatically publish a draft from a generic apply call.
 
-- [ ] **Step 6: Implement bounded task polling and reread verification**
+- [x] **Step 6: Implement bounded task polling and reread verification**
 
   Follow Jira's returned task reference, stop on success/failure/timeout, then
   reread the scheme and compare normalized state. Do not retry a conflict with a
   newly fetched version inside the same apply call.
 
-- [ ] **Step 7: Run focused scheme and model tests**
+- [x] **Step 7: Run focused scheme and model tests**
 
   ```bash
   uv run pytest tests/unit/jira/test_workflow_schemes.py tests/unit/models/test_jira_workflow_scheme_models.py -q
@@ -360,44 +360,44 @@ committed locally; nothing has been pushed or published.
   - `jira_create_workflow_scheme_draft`
   - `jira_publish_workflow_scheme_draft`
 
-- [ ] **Step 1: Write failing server and filtering tests**
+- [x] **Step 1: Write failing server and filtering tests**
 
   Assert every new tool has exactly one toolset tag, read tools have
   `readOnlyHint`, write tools have `write` tags and `@check_write_access`, and
   `READ_ONLY_MODE` hides/blocks every write tool. Assert `jira_transition_issue`
   remains tagged `jira_transitions` and is not reclassified.
 
-- [ ] **Step 2: Run the tests and verify registration failures**
+- [x] **Step 2: Run the tests and verify registration failures**
 
   ```bash
   uv run pytest tests/unit/servers/test_jira_server.py tests/unit/servers/test_mcp_protocol.py tests/unit/utils/test_toolsets.py -q
   ```
 
-- [ ] **Step 3: Add `jira_workflows` and `jira_workflow_schemes` definitions**
+- [x] **Step 3: Add `jira_workflows` and `jira_workflow_schemes` definitions**
 
   Keep both default-disabled like other administrative Jira toolsets. Document
   that the repository's current unset-`TOOLSETS` compatibility behavior enables
   all toolsets, so production users should explicitly set `TOOLSETS` and/or
   `READ_ONLY_MODE=true`.
 
-- [ ] **Step 4: Register read tools**
+- [x] **Step 4: Register read tools**
 
   Accept small scalar filters directly and JSON candidate payloads as validated
   strings where nested graph payloads are required. Return indented JSON with
   `ensure_ascii=False`, matching current server conventions.
 
-- [ ] **Step 5: Register validation and apply tools**
+- [x] **Step 5: Register validation and apply tools**
 
   Require an explicit candidate payload and expected target/version fields. Run
   read/diff/no-op/validate/apply/reread/verify in the server-facing operation.
   Return a structured change summary rather than a success-only string.
 
-- [ ] **Step 6: Update tool-count and filtering assertions**
+- [x] **Step 6: Update tool-count and filtering assertions**
 
   Update only the expected Jira/toolset counts and add explicit assertions for
   the new tool names. Do not change Confluence counts or unrelated tool tags.
 
-- [ ] **Step 7: Run the focused server suite**
+- [x] **Step 7: Run the focused server suite**
 
   ```bash
   uv run pytest tests/unit/servers/test_jira_server.py tests/unit/servers/test_mcp_protocol.py tests/unit/utils/test_toolsets.py -q
@@ -450,12 +450,12 @@ committed locally; nothing has been pushed or published.
 - Consumes: registered tool metadata and the official Cloud API boundaries.
 - Produces: discoverable tool docs and a credential-free Claude Desktop test path.
 
-- [ ] **Step 1: Add workflow categories and tool mappings**
+- [x] **Step 1: Add workflow categories and tool mappings**
 
   Add the new tool names to the generated documentation mapping and describe
   ticket transitions versus workflow-definition edits explicitly.
 
-- [ ] **Step 2: Document safe examples**
+- [x] **Step 2: Document safe examples**
 
   Include inspect, export, diff, validation, and apply examples using placeholder
   values only. Document `TOOLSETS=jira_workflows,jira_workflow_schemes`,
@@ -463,14 +463,14 @@ committed locally; nothing has been pushed or published.
   limitations, stale versions, scheme status migration, and local snapshot
   rollback guidance.
 
-- [ ] **Step 3: Generate and check docs**
+- [x] **Step 3: Generate and check docs**
 
   ```bash
   uv run python scripts/generate_tool_docs.py
   uv run python scripts/generate_tool_docs.py --check
   ```
 
-- [ ] **Step 4: Document Claude Desktop configuration without credentials**
+- [x] **Step 4: Document Claude Desktop configuration without credentials**
 
   Point Claude Desktop at the existing local MCP launch command and explain that
   the server reads `JIRA_URL`, `JIRA_USERNAME`, and `JIRA_API_TOKEN` from the
@@ -487,24 +487,24 @@ committed locally; nothing has been pushed or published.
 - Consumes: the environment-gated existing Jira integration fixtures.
 - Produces: an explicitly opt-in disposable workflow/scheme verification path.
 
-- [ ] **Step 1: Add a separate administration-test gate**
+- [x] **Step 1: Add a separate administration-test gate**
 
   Require `--integration`, `--use-real-data`, a dedicated flag such as
   `--use-real-admin-data`, all existing Jira credentials, and a disposable test
   project/workflow identifier. Skip without all gates.
 
-- [ ] **Step 2: Write read-only live tests**
+- [x] **Step 2: Write read-only live tests**
 
   Retrieve and normalize a known workflow, retrieve its scheme and project
   association, and assert that the result contains a version.
 
-- [ ] **Step 3: Write the gated dry-run/apply test**
+- [x] **Step 3: Write the gated dry-run/apply test**
 
   Export a snapshot, construct a supported non-destructive metadata change,
   validate it, apply only when explicitly enabled, reread it, verify the diff,
   and restore the snapshot or delete the disposable fixture during cleanup.
 
-- [ ] **Step 4: Run the default integration collection without credentials**
+- [x] **Step 4: Run the default integration collection without credentials**
 
   ```bash
   uv run pytest tests/integration/ -q
@@ -521,7 +521,7 @@ committed locally; nothing has been pushed or published.
 - Consumes: all implementation tasks.
 - Produces: a locally committed, test-backed feature branch ready for Claude Desktop testing; no push or PR.
 
-- [ ] **Step 1: Run formatting, lint, typing, and the full test suite**
+- [x] **Step 1: Run formatting, lint, typing, and the full test suite**
 
   ```bash
   pre-commit run --all-files
@@ -531,13 +531,13 @@ committed locally; nothing has been pushed or published.
 
   Resolve failures rather than weakening tests or suppressing errors.
 
-- [ ] **Step 2: Verify the exclusion boundary**
+- [x] **Step 2: Verify the exclusion boundary**
 
   Search the diff and registered tools for issue creation, issue transition,
   sprint membership, backlog move, board issue move, and ranking calls. Confirm
   none were added to the new toolsets.
 
-- [ ] **Step 3: Verify the final local state**
+- [x] **Step 3: Verify the final local state**
 
   ```bash
   git diff --check
@@ -548,7 +548,7 @@ committed locally; nothing has been pushed or published.
   Confirm only the feature worktree changed and the canonical checkout's
   untracked `.tokensave/` and `jiracloud_api_v3.txt` remain untouched.
 
-- [ ] **Step 4: Commit locally (pending explicit user request)**
+- [x] **Step 4: Commit locally**
 
   ```bash
   git add docs/superpowers src/mcp_atlassian tests scripts
