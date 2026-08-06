@@ -276,13 +276,13 @@ class WorkflowAdministrationMixin(JiraClient):
         self._require_workflow_cloud()
         if not isinstance(payload, dict):
             raise ValueError("Workflow update payload must be a JSON object")
-        missing = {"statuses", "workflows"} - payload.keys()
+        missing = {"workflows"} - payload.keys()
         if missing:
             raise ValueError(
                 "Workflow update payload is missing required keys: "
                 + ", ".join(sorted(missing))
             )
-        if not isinstance(payload["statuses"], list):
+        if "statuses" in payload and not isinstance(payload["statuses"], list):
             raise ValueError("Workflow update payload statuses must be a JSON array")
         workflows = payload["workflows"]
         if not isinstance(workflows, list) or not workflows:
@@ -478,20 +478,21 @@ def validate_workflow_update_payload(payload: Any) -> None:
     """
     if not isinstance(payload, dict):
         raise ValueError("Workflow update payload must be a JSON object")
-    missing = {"statuses", "workflows"} - payload.keys()
+    missing = {"workflows"} - payload.keys()
     if missing:
         raise ValueError(
             "Workflow update payload is missing required keys: "
             + ", ".join(sorted(missing))
         )
-    if not isinstance(payload["statuses"], list):
+    if "statuses" in payload and not isinstance(payload["statuses"], list):
         raise ValueError("Workflow update payload statuses must be a JSON array")
     workflows = payload["workflows"]
     if not isinstance(workflows, list) or not workflows:
         raise ValueError(
             "Workflow update payload workflows must be a non-empty JSON array"
         )
-    for status_index, status in enumerate(payload["statuses"]):
+    statuses = payload.get("statuses", [])
+    for status_index, status in enumerate(statuses):
         _validate_workflow_status_update(status, status_index)
     for workflow_index, workflow in enumerate(workflows):
         _validate_workflow_update(workflow, workflow_index)

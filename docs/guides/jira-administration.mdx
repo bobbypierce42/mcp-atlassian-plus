@@ -85,6 +85,13 @@ Validate without applying:
 }
 ```
 
+For an existing global status, do not put a reference-only object in the
+top-level `statuses` array. Jira's official `WorkflowStatusUpdate` schema
+requires `name`, `statusCategory`, and `statusReference` when that array is
+used for status edits. Omit the top-level `statuses` property, or set it to
+`[]`, when changing only the workflow graph; keep each nested workflow status
+layout's `statusReference` and properties intact.
+
 The example is intentionally only a shape illustration. A real update must
 include the complete workflow graph, including every transition's actions,
 conditions, validators, triggers, links, properties, and status layout data.
