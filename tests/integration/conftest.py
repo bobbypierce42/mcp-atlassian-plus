@@ -28,3 +28,9 @@ def pytest_addoption(parser):
         default=False,
         help="run integration tests",
     )
+    parser.addoption(
+        "--use-real-admin-data",
+        action="store_true",
+        default=False,
+        help="run explicitly enabled Jira administration integration tests",
+    )

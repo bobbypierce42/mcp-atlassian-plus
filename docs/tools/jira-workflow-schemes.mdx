@@ -1,0 +1,140 @@
+---
+title: "Jira Workflow Schemes"
+description: "Inspect and administer workflow schemes and project mappings"
+---
+
+### Get Workflow Schemes
+
+Inspect workflow schemes without changing project mappings.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `project_ids` | `string` | No | Comma-separated or JSON-array Jira project IDs. |
+| `workflow_scheme_ids` | `string` | No | Comma-separated or JSON-array workflow scheme IDs. |
+
+---
+
+### Get Workflow Scheme Project Associations
+
+Inspect which workflow schemes are assigned to Jira projects.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `project_ids` | `string` | Yes | Comma-separated or JSON-array Jira project IDs. |
+
+---
+
+### Get Required Workflow Scheme Mappings
+
+Calculate status mappings Jira requires before a scheme update.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `mapping_payload` | `string` | Yes | Official workflow scheme mapping request as a JSON object string. |
+
+---
+
+### Assign Workflow Scheme To Project
+
+Assign and reread a workflow scheme for a classic project.
+
+<Note>This is a **write** tool. Disabled when `READ_ONLY_MODE=true`. Also requires `JIRA_ADMIN_WRITE_ENABLED=true`.</Note>
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `project_id` | `string` | Yes | Classic Jira project ID. |
+| `workflow_scheme_id` | `string` | Yes | Workflow scheme ID to assign to the project. |
+
+---
+
+### Validate Workflow Scheme Update
+
+Run local and required-mapping preflight without changing Jira.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `update_payload` | `string` | Yes | Complete versioned workflow scheme payload as a JSON object string. |
+
+---
+
+### Get Workflow Scheme Draft
+
+Read a classic workflow scheme draft without publishing it.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `scheme_id` | `string` | Yes | Workflow scheme ID. |
+
+---
+
+### Update Workflow Scheme
+
+Apply one versioned workflow scheme update and verify it by rereading.
+
+<Note>This is a **write** tool. Disabled when `READ_ONLY_MODE=true`. Also requires `JIRA_ADMIN_WRITE_ENABLED=true`.</Note>
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `update_payload` | `string` | Yes | Complete versioned workflow scheme payload as a JSON object string. |
+| `validate_only` | `boolean` | No | Run local and required-mapping preflight without applying the scheme update. |
+
+---
+
+### Create Workflow Scheme Draft
+
+Create a separate classic workflow scheme draft.
+
+<Note>This is a **write** tool. Disabled when `READ_ONLY_MODE=true`. Also requires `JIRA_ADMIN_WRITE_ENABLED=true`.</Note>
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `scheme_id` | `string` | Yes | Active workflow scheme ID. |
+
+---
+
+### Update Workflow Scheme Draft
+
+Update a workflow scheme draft without publishing it.
+
+<Note>This is a **write** tool. Disabled when `READ_ONLY_MODE=true`. Also requires `JIRA_ADMIN_WRITE_ENABLED=true`.</Note>
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `scheme_id` | `string` | Yes | Workflow scheme ID. |
+| `update_payload` | `string` | Yes | Draft scheme payload as a JSON object string. |
+
+---
+
+### Publish Workflow Scheme Draft
+
+Publish or validate a workflow scheme draft explicitly.
+
+<Note>This is a **write** tool. Disabled when `READ_ONLY_MODE=true`. Also requires `JIRA_ADMIN_WRITE_ENABLED=true`.</Note>
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `scheme_id` | `string` | Yes | Workflow scheme ID. |
+| `mapping_options` | `string` | Yes | Explicit status-mapping options as a JSON object string. |
+| `validate_only` | `boolean` | No | Use Jira's official validation-only mode; no draft publication is performed. |
+
+---

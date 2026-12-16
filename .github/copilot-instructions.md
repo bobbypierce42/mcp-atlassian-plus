@@ -23,10 +23,10 @@ uv run pytest
 uv run pytest --cov=mcp_atlassian
 
 # Run single test file
-uv run pytest tests/unit/test_preprocessing.py
+uv run pytest tests/unit/preprocessing/test_content_processing.py
 
 # Run single test function
-uv run pytest tests/unit/test_preprocessing.py::test_specific_function
+uv run pytest tests/unit/preprocessing/test_content_processing.py::test_specific_function
 ```
 
 **Running the Server**:
@@ -40,8 +40,8 @@ uv run mcp-atlassian -v              # Verbose logging mode
 
 ### Mixin-Based Composition
 Functionality is organized into **focused mixins** that compose together:
-- **Jira**: `JiraFetcher` inherits from 13 feature mixins (ProjectsMixin, IssuesMixin, WorklogMixin, etc.)
-- **Confluence**: `ConfluenceFetcher` inherits from 7 feature mixins (SearchMixin, PagesMixin, SpacesMixin, etc.)
+- **Jira**: `JiraFetcher` inherits from the feature mixins listed in `jira/__init__.py` (ProjectsMixin, IssuesMixin, WorklogMixin, etc.)
+- **Confluence**: `ConfluenceFetcher` inherits from the feature mixins listed in `confluence/__init__.py` (SearchMixin, PagesMixin, SpacesMixin, etc.)
 
 Each mixin lives in its own module under `src/mcp_atlassian/jira/` or `src/mcp_atlassian/confluence/`.
 
@@ -75,7 +75,7 @@ Servers (`src/mcp_atlassian/servers/`) use FastMCP framework:
 ## Key Conventions
 
 ### Package Management
-**Always use `uv`, never `pip`**. This is a hard requirement for dependency management.
+**Always use `uv`, never `pip`**.
 
 ### Branching Strategy
 **Never work on `main`**. Always create feature branches:
@@ -85,7 +85,7 @@ git checkout -b fix/issue-description       # For bug fixes
 ```
 
 ### Tool Naming
-MCP tools follow the pattern: `{service}_{action}`
+MCP tools follow the pattern: `{service}_{action}_{target}`
 - Examples: `jira_create_issue`, `confluence_get_page`, `jira_search`
 
 ### Type Safety
@@ -122,7 +122,7 @@ The codebase supports multiple authentication methods:
 - **Personal Access Tokens (PAT)**: Server/Data Center deployments
 - **OAuth 2.0**: Interactive user authentication with consent flow
 
-Auth configuration lives in `src/mcp_atlassian/utils/auth.py`.
+Auth configuration lives in `src/mcp_atlassian/utils/oauth.py` (OAuth) and the `from_env()` factories in `jira/config.py` and `confluence/config.py`.
 
 ## Pre-commit Hooks
 Pre-commit runs:

@@ -10,18 +10,23 @@ from requests.exceptions import HTTPError
 
 from mcp_atlassian.exceptions import MCPAtlassianAuthenticationError
 from mcp_atlassian.utils.decorators import (
+    check_admin_write_access,
     check_write_access,
     deprecated_tool,
+    handle_atlassian_api_errors,
     handle_auth_errors,
     handle_tool_errors,
 )
+from mcp_atlassian.utils.http import ResponseTooLargeError
 
 
 class DummyContext:
-    def __init__(self, read_only):
+    def __init__(self, read_only, *, admin_write_enabled=False):
         self.request_context = MagicMock()
         self.request_context.lifespan_context = {
-            "app_lifespan_context": MagicMock(read_only=read_only)
+            "app_lifespan_context": MagicMock(
+                read_only=read_only, admin_write_enabled=admin_write_enabled
+            )
         }
 
 
@@ -46,6 +51,38 @@ async def test_check_write_access_allows_in_writable():
     ctx = DummyContext(read_only=False)
     result = await dummy_tool(ctx, 4)
     assert result == 8
+
+
+@pytest.mark.asyncio
+async def test_check_admin_write_access_blocks_when_disabled():
+    @check_admin_write_access
+    async def dummy_admin_tool(ctx):
+        return "updated"
+
+    with pytest.raises(ToolError, match="administration write access"):
+        await dummy_admin_tool(DummyContext(read_only=False, admin_write_enabled=False))
+
+
+@pytest.mark.asyncio
+async def test_check_admin_write_access_blocks_in_read_only_mode():
+    @check_admin_write_access
+    async def dummy_admin_tool(ctx):
+        return "updated"
+
+    with pytest.raises(ToolError, match="read-only mode"):
+        await dummy_admin_tool(DummyContext(read_only=True, admin_write_enabled=True))
+
+
+@pytest.mark.asyncio
+async def test_check_admin_write_access_allows_when_enabled():
+    @check_admin_write_access
+    async def dummy_admin_tool(ctx):
+        return "updated"
+
+    result = await dummy_admin_tool(
+        DummyContext(read_only=False, admin_write_enabled=True)
+    )
+    assert result == "updated"
 
 
 @pytest.mark.asyncio
@@ -209,3 +246,17 @@ def test_handle_auth_errors_passes_through_no_response():
 
     with pytest.raises(HTTPError):
         Svc().fail()
+
+
+def test_api_errors_name_a_too_large_response_instead_of_a_network_error():
+    class Service:
+        @handle_atlassian_api_errors("Jira API")
+        def search(self) -> None:
+            raise ResponseTooLargeError("Response body passed the 10 byte limit")
+
+    with pytest.raises(ValueError) as exc:
+        Service().search()
+    assert str(exc.value) == (
+        "Jira API response to search is too large: "
+        "Response body passed the 10 byte limit"
+    )

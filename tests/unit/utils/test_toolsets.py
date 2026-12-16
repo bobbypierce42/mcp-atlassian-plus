@@ -15,6 +15,19 @@ from mcp_atlassian.utils.toolsets import (
 class TestGetEnabledToolsets:
     """Tests for get_enabled_toolsets() env var parsing."""
 
+    def test_workflow_administration_toolsets_are_opt_in(self):
+        """Workflow administration must not be part of the default toolsets."""
+        from mcp_atlassian.utils.toolsets import JIRA_TOOLSETS
+
+        assert JIRA_TOOLSETS["jira_workflows"].default is False
+        assert JIRA_TOOLSETS["jira_workflow_schemes"].default is False
+        assert JIRA_TOOLSETS["jira_board_settings"].default is False
+        assert JIRA_TOOLSETS["jira_project_admin"].default is False
+        assert "jira_workflows" not in DEFAULT_TOOLSETS
+        assert "jira_workflow_schemes" not in DEFAULT_TOOLSETS
+        assert "jira_board_settings" not in DEFAULT_TOOLSETS
+        assert "jira_project_admin" not in DEFAULT_TOOLSETS
+
     @pytest.mark.parametrize(
         "env_value, expected",
         [
@@ -34,12 +47,12 @@ class TestGetEnabledToolsets:
         assert result == expected
 
     def test_all_keyword(self, monkeypatch):
-        """Test 'all' keyword returns all 25 toolset names."""
+        """Test 'all' keyword returns all toolset names."""
         monkeypatch.setenv("TOOLSETS", "all")
         result = get_enabled_toolsets()
         assert result is not None
         assert result == set(ALL_TOOLSETS.keys())
-        assert len(result) == 25
+        assert len(result) == 30
 
     def test_all_keyword_case_insensitive(self, monkeypatch):
         """Test 'ALL' keyword is case-insensitive."""
@@ -47,7 +60,7 @@ class TestGetEnabledToolsets:
         result = get_enabled_toolsets()
         assert result is not None
         assert result == set(ALL_TOOLSETS.keys())
-        assert len(result) == 25
+        assert len(result) == 30
 
     def test_default_keyword(self, monkeypatch):
         """Test 'default' keyword returns 6 default toolset names."""
@@ -98,14 +111,14 @@ class TestGetEnabledToolsets:
         assert DEFAULT_TOOLSETS == expected_defaults
 
     def test_all_toolsets_count(self):
-        """Verify ALL_TOOLSETS has exactly 25 entries."""
-        assert len(ALL_TOOLSETS) == 25
+        """Verify ALL_TOOLSETS has exactly 30 entries."""
+        assert len(ALL_TOOLSETS) == 30
 
     def test_all_toolsets_contains_jira_and_confluence(self):
         """Verify ALL_TOOLSETS has both Jira and Confluence toolsets."""
         jira_toolsets = {k for k in ALL_TOOLSETS if k.startswith("jira_")}
         confluence_toolsets = {k for k in ALL_TOOLSETS if k.startswith("confluence_")}
-        assert len(jira_toolsets) == 16
+        assert len(jira_toolsets) == 21
         assert len(confluence_toolsets) == 8
 
 
@@ -262,7 +275,16 @@ class TestToolsetTagCompleteness:
 
     def test_jira_tool_count(self, jira_tools):
         """Verify expected number of Jira tools."""
-        assert len(jira_tools) == 63, f"Expected 63 Jira tools, got {len(jira_tools)}"
+        assert len(jira_tools) == 109, f"Expected 109 Jira tools, got {len(jira_tools)}"
+
+    def test_status_inventory_tools_are_workflow_reads(self, jira_tools):
+        """Status inventory tools stay in the read-only workflow toolset."""
+        for name in ("list_statuses", "get_status", "map_statuses"):
+            tool = jira_tools[name]
+            assert "jira" in tool.tags
+            assert "read" in tool.tags
+            assert "toolset:jira_workflows" in tool.tags
+            assert tool.annotations.readOnlyHint is True
 
     def test_confluence_tool_count(self, confluence_tools):
         """Verify expected number of Confluence tools."""

@@ -62,6 +62,62 @@ CATEGORY_TOOLS: dict[str, list[str]] = {
         "jira_add_issues_to_sprint",
         "jira_move_issues_to_backlog",
     ],
+    "jira-workflows": [
+        "jira_list_workflows",
+        "jira_get_workflow",
+        "jira_list_statuses",
+        "jira_get_status",
+        "jira_map_statuses",
+        "jira_get_workflow_capabilities",
+        "jira_get_workflow_rule_schemas",
+        "jira_list_workflow_versions",
+        "jira_get_workflow_version",
+        "jira_preview_workflow",
+        "jira_export_workflow",
+        "jira_snapshot_workflow",
+        "jira_diff_workflow",
+        "jira_validate_workflow_update",
+        "jira_apply_workflow_update",
+    ],
+    "jira-workflow-schemes": [
+        "jira_get_workflow_schemes",
+        "jira_get_workflow_scheme_project_associations",
+        "jira_get_workflow_scheme_required_mappings",
+        "jira_assign_workflow_scheme_to_project",
+        "jira_validate_workflow_scheme_update",
+        "jira_get_workflow_scheme_draft",
+        "jira_update_workflow_scheme",
+        "jira_create_workflow_scheme_draft",
+        "jira_update_workflow_scheme_draft",
+        "jira_publish_workflow_scheme_draft",
+    ],
+    "jira-board-settings": [
+        "jira_list_board_settings",
+        "jira_get_board",
+        "jira_get_board_settings",
+        "jira_get_board_configuration",
+        "jira_get_board_features",
+        "jira_get_board_projects",
+        "jira_get_board_quick_filters",
+        "jira_get_board_property_keys",
+        "jira_get_board_property",
+        "jira_toggle_board_feature",
+        "jira_set_board_property",
+        "jira_delete_board_property",
+    ],
+    "jira-project-administration": [
+        "jira_get_project_administration",
+        "jira_get_project_features",
+        "jira_get_project_statuses",
+        "jira_get_project_property_keys",
+        "jira_get_project_property",
+        "jira_set_project_feature_state",
+        "jira_set_project_property",
+        "jira_delete_project_property",
+    ],
+    "jira-agile-governance": [
+        "jira_inspect_agile_governance",
+    ],
     "jira-comments-worklogs": [
         "jira_add_comment",
         "jira_edit_comment",
@@ -171,6 +227,31 @@ CATEGORY_META: dict[str, dict[str, str]] = {
         "title": "Jira Agile",
         "description": "Boards, sprints, and agile project management",
     },
+    "jira-workflows": {
+        "title": "Jira Workflow Administration",
+        "description": (
+            "Inspect, normalize, diff, validate, and explicitly apply "
+            "workflow definitions"
+        ),
+    },
+    "jira-workflow-schemes": {
+        "title": "Jira Workflow Schemes",
+        "description": "Inspect and administer workflow schemes and project mappings",
+    },
+    "jira-board-settings": {
+        "title": "Jira Board Settings",
+        "description": (
+            "Inspect board configuration and update only officially supported settings"
+        ),
+    },
+    "jira-project-administration": {
+        "title": "Jira Project Administration",
+        "description": "Inspect project setup, features, and typed properties",
+    },
+    "jira-agile-governance": {
+        "title": "Jira Agile Governance",
+        "description": "Run read-only board and workflow alignment checks",
+    },
     "jira-comments-worklogs": {
         "title": "Jira Comments & Worklogs",
         "description": ("Comments, worklogs, changelogs, and user profiles"),
@@ -225,9 +306,10 @@ _TOOL_TO_CATEGORY: dict[str, str] = {}
 for _cat, _tools in CATEGORY_TOOLS.items():
     for _t in _tools:
         if _t in _TOOL_TO_CATEGORY:
-            raise ValueError(
+            message = (
                 f"Tool '{_t}' is mapped to both '{_TOOL_TO_CATEGORY[_t]}' and '{_cat}'"
             )
+            raise ValueError(message)
         _TOOL_TO_CATEGORY[_t] = _cat
 
 
@@ -270,6 +352,7 @@ class ToolDoc:
     display_name: str
     description: str
     is_write: bool
+    is_admin_write: bool = False
     parameters: list[ToolParam] = field(default_factory=list)
     override: ToolOverride | None = None
 
@@ -374,6 +457,8 @@ async def get_all_tools() -> dict[str, dict[str, Any]]:
             "tags": tool.tags if hasattr(tool, "tags") else set(),
             "annotations": getattr(tool, "annotations", None),
             "is_write": "write" in (tool.tags if hasattr(tool, "tags") else set()),
+            "is_admin_write": "jira_admin_write"
+            in (tool.tags if hasattr(tool, "tags") else set()),
         }
 
     for tool in confluence_tools:
@@ -384,6 +469,8 @@ async def get_all_tools() -> dict[str, dict[str, Any]]:
             "tags": tool.tags if hasattr(tool, "tags") else set(),
             "annotations": getattr(tool, "annotations", None),
             "is_write": "write" in (tool.tags if hasattr(tool, "tags") else set()),
+            "is_admin_write": "jira_admin_write"
+            in (tool.tags if hasattr(tool, "tags") else set()),
         }
 
     return all_tools
@@ -465,6 +552,7 @@ def build_tool_docs(
                 display_name=display_name,
                 description=description,
                 is_write=info["is_write"],
+                is_admin_write=info["is_admin_write"],
                 parameters=params,
                 override=overrides.get(tool_name),
             )
@@ -703,7 +791,10 @@ def check_coverage(tools: dict[str, dict[str, Any]]) -> bool:
 COUNT_RULES = (
     CountRule(
         "README.md",
-        re.compile(r"\*\*(\d+)\s+tools?\s+total\*\*", re.IGNORECASE),
+        re.compile(
+            r"\*\*(\d+)(?:\s+registered)?\s+tools?\s+total\*\*",
+            re.IGNORECASE,
+        ),
         "total_tools",
     ),
     CountRule(
@@ -732,17 +823,23 @@ COUNT_RULES = (
     ),
     CountRule(
         "docs.json",
-        re.compile(r"all (\d+)\s+tools? enabled by default", re.IGNORECASE),
+        re.compile(r"(?:all\s+)?(\d+)\s+(?:registered\s+)?tools?", re.IGNORECASE),
         "total_tools",
     ),
     CountRule(
         "docs/tools-reference.mdx",
-        re.compile(r'description: "Overview of all (\d+) MCP tools?', re.IGNORECASE),
+        re.compile(
+            r'description: "Overview of all (\d+)(?: registered)? MCP tools?',
+            re.IGNORECASE,
+        ),
         "total_tools",
     ),
     CountRule(
         "docs/tools-reference.mdx",
-        re.compile(r"provides \*\*(\d+)\s+tools?\*\*", re.IGNORECASE),
+        re.compile(
+            r"provides \*\*(\d+)(?:\s+registered)?\s+tools?\*\*",
+            re.IGNORECASE,
+        ),
         "total_tools",
     ),
     CountRule(

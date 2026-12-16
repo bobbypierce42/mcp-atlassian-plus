@@ -1,0 +1,220 @@
+---
+title: "Jira Workflow Administration"
+description: "Inspect, normalize, diff, validate, and explicitly apply workflow definitions"
+---
+
+### List Workflow Definitions
+
+List Jira Cloud workflow definitions without changing any configuration.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `workflow_name` | `string` | No | Optional workflow name filter. |
+| `query_string` | `string` | No | Optional case-insensitive workflow name query. |
+| `project_id` | `string` | No | Optional Jira project ID filter. |
+| `is_active` | `boolean` | No | Optional active/inactive workflow filter. |
+| `scope` | `string` | No | Optional workflow scope filter. |
+| `order_by` | `string` | No | Optional Jira workflow ordering expression. |
+| `expand` | `string` | No | Optional comma-separated workflow expansions. |
+| `start_at` | `integer` | No | Starting index for pagination. |
+| `max_results` | `integer` | No | Maximum workflows to return. |
+
+---
+
+### Get Workflow Definition
+
+Retrieve one complete Jira Cloud workflow graph and related statuses.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `workflow_id` | `string` | No | Workflow entity ID; provide this or workflow_name. |
+| `workflow_name` | `string` | No | Workflow name; provide this or workflow_id. |
+
+---
+
+### List Jira Statuses
+
+List Jira Cloud status definitions, preserving their exact IDs and scope.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `project_id` | `string` | No | Optional Jira project ID to scope the status search. |
+| `include_global_statuses` | `boolean` | No | Include statuses available globally. |
+| `search_string` | `string` | No | Optional case-insensitive status name search. |
+| `status_category` | `string` | No | Optional Jira status category filter. |
+| `start_at` | `integer` | No | Starting index for pagination. |
+| `max_results` | `integer` | No | Maximum statuses to return per page. |
+
+---
+
+### Get Jira Status
+
+Retrieve one Jira Cloud status definition by ID or name.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `status_id_or_name` | `string` | Yes | Exact Jira status ID or status name. |
+
+---
+
+### Map Jira Statuses
+
+Map exact Jira status IDs to the workflows and projects that use them.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `status_ids` | `string` | No | Optional comma-separated or JSON-array status IDs. When omitted, inventory all matching statuses. |
+| `project_id` | `string` | No | Optional Jira project ID to scope status inventory. |
+| `include_global_statuses` | `boolean` | No | Include statuses available globally. |
+| `search_string` | `string` | No | Optional case-insensitive status name search. |
+| `status_category` | `string` | No | Optional Jira status category filter. |
+| `max_results` | `integer` | No | Maximum statuses or usages per API page. |
+| `include_project_usages` | `boolean` | No | Include project IDs that use each status. |
+
+---
+
+### Get Workflow Capabilities
+
+Retrieve Jira's supported workflow rule capabilities.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `workflow_id` | `string` | No | Optional workflow entity ID to scope capabilities. |
+| `project_id` | `string` | No | Optional Jira project ID to scope capabilities. |
+| `issue_type_id` | `string` | No | Optional issue type ID to scope capabilities. |
+
+---
+
+### Get Workflow Rule Schemas
+
+Return parameter names, types, cardinality, and allowed values for native rules.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `rule_keys` | `string` | No | Optional comma-separated string, JSON array, or list of native rule keys. When omitted, return all documented schemas. |
+
+---
+
+### List Workflow Versions
+
+List retained Jira workflow versions; Jira history is time-limited.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `workflow_id` | `string` | Yes | Workflow entity ID. |
+
+---
+
+### Get Workflow Version
+
+Read one retained workflow version from Jira's official history API.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `workflow_id` | `string` | Yes | Workflow entity ID. |
+| `version` | `integer` | Yes | Retained workflow version number. |
+
+---
+
+### Preview Workflow
+
+Preview a project's workflows without applying a workflow change.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `preview_payload` | `string` | Yes | Official workflow preview request as a JSON object string. |
+
+---
+
+### Export Workflow Definition
+
+Export a complete normalized workflow/status snapshot with a stable hash.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `workflow_id` | `string` | No | Workflow entity ID; provide this or workflow_name. |
+| `workflow_name` | `string` | No | Workflow name; provide this or workflow_id. |
+
+---
+
+### Snapshot Workflow
+
+Save a normalized workflow snapshot locally without changing Jira.
+
+<Note>This is a **write** tool. Disabled when `READ_ONLY_MODE=true`.</Note>
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `workflow_id` | `string` | Yes | Workflow entity ID. |
+| `path` | `string` | Yes | JSON file path inside the server's file directory (MCP_ATLASSIAN_FILES_DIR) where the snapshot is saved. |
+
+---
+
+### Diff Workflow Definition
+
+Produce a deterministic diff without validating or applying a change.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `workflow_id` | `string` | Yes | Workflow entity ID. |
+| `candidate_workflow` | `string` | Yes | Complete candidate workflow graph as a JSON object string. |
+| `response_detail` | `string` | No | Response size: summary, bounded diff, or full. |
+
+---
+
+### Validate Workflow Update
+
+Validate a workflow update with Jira without applying it.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `update_payload` | `string` | Yes | Official WorkflowUpdateRequest JSON object string. For graph-only edits that reuse existing statuses, omit top-level statuses or set it to []; an entry with id references an existing status, so name, statusCategory, and description are optional. Numeric statusReference values are valid. Accept statusCategory as TODO\|IN_PROGRESS\|DONE or new\|indeterminate\|done. |
+| `validation_levels` | `string` | No | Comma-separated validation levels; defaults to ERROR,WARNING. |
+| `response_detail` | `string` | No | Response size: summary, bounded diff, or full. |
+
+---
+
+### Apply Workflow Update
+
+Validate, apply, reread, and verify one workflow update.
+
+<Note>This is a **write** tool. Disabled when `READ_ONLY_MODE=true`. Also requires `JIRA_ADMIN_WRITE_ENABLED=true`.</Note>
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `workflow_id` | `string` | Yes | Exactly one workflow entity ID. |
+| `update_payload` | `string` | Yes | Official WorkflowUpdateRequest JSON object string. For graph-only edits that reuse existing statuses, omit top-level statuses or set it to []; an entry with id references an existing status, so name, statusCategory, and description are optional. Numeric statusReference values are valid. Accept statusCategory as TODO\|IN_PROGRESS\|DONE or new\|indeterminate\|done. |
+| `validation_levels` | `string` | No | Comma-separated validation levels; defaults to ERROR,WARNING. |
+| `response_detail` | `string` | No | Response size: summary, bounded diff, or full. |
+
+---

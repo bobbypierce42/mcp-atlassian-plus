@@ -10,6 +10,7 @@ from atlassian.jira import Jira
 
 from .attachments import AttachmentsMixin
 from .boards import BoardsMixin
+from .board_settings import BoardSettingsMixin
 from .client import JiraClient
 from .comments import CommentsMixin
 from .config import JiraConfig
@@ -24,18 +25,25 @@ from .issues import IssuesMixin
 from .links import LinksMixin
 from .metrics import MetricsMixin
 from .project_analysis import ProjectAnalysisMixin
+from .project_administration import ProjectAdministrationMixin
 from .projects import ProjectsMixin
+from .scope import ScopeMixin
 from .queues import QueuesMixin
 from .sla import SLAMixin
 from .search import SearchMixin
 from .sprints import SprintsMixin
+from .status_administration import StatusAdministrationMixin
 from .transitions import TransitionsMixin
 from .users import UsersMixin
 from .watchers import WatchersMixin
 from .worklog import WorklogMixin
+from .workflow_administration import WorkflowAdministrationMixin
+from .workflow_schemes import WorkflowSchemeAdministrationMixin
 
 
 class JiraFetcher(
+    ProjectAdministrationMixin,
+    BoardSettingsMixin,
     ProjectsMixin,
     FieldsMixin,
     FieldOptionsMixin,
@@ -59,6 +67,10 @@ class JiraFetcher(
     SLAMixin,
     DevelopmentMixin,
     ProjectAnalysisMixin,
+    WorkflowAdministrationMixin,
+    StatusAdministrationMixin,
+    WorkflowSchemeAdministrationMixin,
+    ScopeMixin,
 ):
     """
     The main Jira client class providing access to all Jira operations.
@@ -82,6 +94,7 @@ class JiraFetcher(
     - MetricsMixin: Issue metrics and date operations
     - QueuesMixin: Service Desk queue read operations (Server/DC)
     - SLAMixin: SLA calculations
+    - ScopeMixin: JIRA_PROJECTS_FILTER checks used by every tool
 
     The class structure is designed to maintain backward compatibility while
     improving code organization and maintainability.

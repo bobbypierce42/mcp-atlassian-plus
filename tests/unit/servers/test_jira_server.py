@@ -1,5 +1,6 @@
 """Unit tests for the Jira FastMCP server implementation."""
 
+import base64
 import json
 import logging
 import os
@@ -12,6 +13,8 @@ import pytest
 from fastmcp import Client, FastMCP
 from fastmcp.client import FastMCPTransport
 from fastmcp.exceptions import ToolError
+from mcp.types import BlobResourceContents, EmbeddedResource, TextContent
+from requests.exceptions import HTTPError
 from starlette.requests import Request
 
 from src.mcp_atlassian.jira import JiraFetcher
@@ -25,12 +28,14 @@ from src.mcp_atlassian.models.jira import (
 )
 from src.mcp_atlassian.servers.context import MainAppContext
 from src.mcp_atlassian.servers.main import AtlassianMCP
+from src.mcp_atlassian.utils.media import ATTACHMENT_MAX_BYTES
 from src.mcp_atlassian.utils.oauth import OAuthConfig
 from tests.fixtures.jira_mocks import (
     MOCK_JIRA_COMMENTS_SIMPLIFIED,
     MOCK_JIRA_ISSUE_RESPONSE_SIMPLIFIED,
     MOCK_JIRA_JQL_RESPONSE_SIMPLIFIED,
 )
+from tests.fixtures.jira_workflow_admin import canonical_workflow_graph
 
 logger = logging.getLogger(__name__)
 
@@ -88,6 +93,17 @@ def mock_jira_fetcher():
     mock_fetcher.get_available_transitions.return_value = []
     mock_fetcher.get_issue_watchers.return_value = {"watchCount": 0, "watchers": []}
     mock_fetcher.get_worklogs.return_value = []
+    mock_fetcher.get_workflow_capabilities.return_value = {
+        "systemRules": [
+            {"ruleKey": "future:condition"},
+            {"ruleKey": "future:validator"},
+            {"ruleKey": "future:action"},
+            {"ruleKey": "future:trigger"},
+        ]
+    }
+    # Default: the fixture issue is not an Epic, so epic_summary is
+    # reported not-applicable and get_epic_summary is never called.
+    mock_fetcher._is_epic_issue_type.return_value = False
 
     # Configure search_issues to return fixture data
     def mock_search_issues(jql, **kwargs):
@@ -323,6 +339,14 @@ def mock_jira_fetcher():
 
     mock_get_user_profile.side_effect = side_effect_func
     mock_fetcher.get_user_profile_by_identifier = mock_get_user_profile
+    mock_fetcher.get_current_user_profile.return_value = {
+        "account_id": "5b10ac8d82e05b22cc7d4ef5",
+        "display_name": "Current User",
+        "name": "Current User",
+        "email": "current.user@example.com",
+        "avatar_url": None,
+        "groups": {"size": 1, "items": [{"name": "jira-users"}]},
+    }
 
     mock_service_desk = MagicMock()
     mock_service_desk.to_simplified_dict.return_value = {
@@ -444,7 +468,9 @@ def test_jira_mcp(mock_jira_fetcher, mock_base_jira_config):
     async def test_lifespan(app: FastMCP) -> AsyncGenerator[MainAppContext, None]:
         try:
             yield MainAppContext(
-                full_jira_config=mock_base_jira_config, read_only=False
+                full_jira_config=mock_base_jira_config,
+                read_only=False,
+                admin_write_enabled=True,
             )
         finally:
             pass
@@ -456,7 +482,9 @@ def test_jira_mcp(mock_jira_fetcher, mock_base_jira_config):
         add_comment,
         add_issues_to_sprint,
         add_worklog,
+        apply_workflow_update,
         assign_issue,
+        assign_workflow_scheme_to_project,
         batch_create_issues,
         batch_create_versions,
         batch_get_changelogs,
@@ -465,12 +493,25 @@ def test_jira_mcp(mock_jira_fetcher, mock_base_jira_config):
         create_issue_link,
         create_remote_issue_link,
         create_sprint,
+        create_workflow_scheme_draft,
+        delete_board_property,
         delete_issue,
+        delete_project_property,
+        diff_workflow,
         download_attachments,
         edit_comment,
+        export_workflow,
         get_agile_boards,
         get_all_projects,
+        get_board,
+        get_board_configuration,
+        get_board_features,
         get_board_issues,
+        get_board_projects,
+        get_board_property,
+        get_board_property_keys,
+        get_board_quick_filters,
+        get_board_settings,
         get_create_fields,
         get_cross_project_dependencies,
         get_field_options,
@@ -483,11 +524,16 @@ def test_jira_mcp(mock_jira_fetcher, mock_base_jira_config):
         get_issues_development_info,
         get_link_types,
         get_proforma_form_details,
+        get_project_administration,
         get_project_components,
         get_project_epic_hierarchy,
+        get_project_features,
         get_project_fields,
         get_project_issue_types,
         get_project_issues,
+        get_project_property,
+        get_project_property_keys,
+        get_project_statuses,
         get_project_versions,
         get_queue_issues,
         get_request_type_fields,
@@ -496,22 +542,48 @@ def test_jira_mcp(mock_jira_fetcher, mock_base_jira_config):
         get_service_desk_queues,
         get_sprint_issues,
         get_sprints_from_board,
+        get_status,
         get_transitions,
         get_user_profile,
+        get_workflow,
+        get_workflow_capabilities,
+        get_workflow_rule_schemas,
+        get_workflow_scheme_draft,
+        get_workflow_scheme_project_associations,
+        get_workflow_scheme_required_mappings,
+        get_workflow_schemes,
+        get_workflow_version,
         get_worklog,
+        inspect_agile_governance,
         link_to_epic,
+        list_board_settings,
+        list_statuses,
+        list_workflow_versions,
+        list_workflows,
+        map_statuses,
         move_issue,
         move_issues_to_backlog,
+        preview_workflow,
+        publish_workflow_scheme_draft,
         remove_issue_link,
         search,
         search_assignable_users,
         search_fields,
         search_projects,
+        set_board_property,
+        set_project_feature_state,
+        set_project_property,
+        snapshot_workflow,
+        toggle_board_feature,
         transition_issue,
         update_issue,
         update_proforma_form_answers,
         update_sprint,
         update_version,
+        update_workflow_scheme,
+        update_workflow_scheme_draft,
+        validate_workflow_scheme_update,
+        validate_workflow_update,
     )
 
     jira_sub_mcp = FastMCP(name="TestJiraSubMCP")
@@ -525,6 +597,14 @@ def test_jira_mcp(mock_jira_fetcher, mock_base_jira_config):
     jira_sub_mcp.add_tool(search_fields)
     jira_sub_mcp.add_tool(get_project_issues)
     jira_sub_mcp.add_tool(get_project_versions)
+    jira_sub_mcp.add_tool(get_project_administration)
+    jira_sub_mcp.add_tool(get_project_features)
+    jira_sub_mcp.add_tool(get_project_statuses)
+    jira_sub_mcp.add_tool(get_project_property)
+    jira_sub_mcp.add_tool(get_project_property_keys)
+    jira_sub_mcp.add_tool(set_project_feature_state)
+    jira_sub_mcp.add_tool(set_project_property)
+    jira_sub_mcp.add_tool(delete_project_property)
     jira_sub_mcp.add_tool(get_project_components)
     jira_sub_mcp.add_tool(get_project_fields)
     jira_sub_mcp.add_tool(get_project_issue_types)
@@ -545,9 +625,47 @@ def test_jira_mcp(mock_jira_fetcher, mock_base_jira_config):
     jira_sub_mcp.add_tool(get_proforma_form_details)
     jira_sub_mcp.add_tool(get_project_epic_hierarchy)
     jira_sub_mcp.add_tool(get_agile_boards)
+    jira_sub_mcp.add_tool(list_board_settings)
+    jira_sub_mcp.add_tool(get_board)
+    jira_sub_mcp.add_tool(get_board_configuration)
+    jira_sub_mcp.add_tool(get_board_features)
+    jira_sub_mcp.add_tool(get_board_settings)
     jira_sub_mcp.add_tool(get_board_issues)
+    jira_sub_mcp.add_tool(get_board_projects)
+    jira_sub_mcp.add_tool(get_board_property)
+    jira_sub_mcp.add_tool(get_board_property_keys)
+    jira_sub_mcp.add_tool(get_board_quick_filters)
+    jira_sub_mcp.add_tool(toggle_board_feature)
+    jira_sub_mcp.add_tool(set_board_property)
+    jira_sub_mcp.add_tool(delete_board_property)
     jira_sub_mcp.add_tool(get_sprints_from_board)
     jira_sub_mcp.add_tool(get_sprint_issues)
+    jira_sub_mcp.add_tool(inspect_agile_governance)
+    jira_sub_mcp.add_tool(get_workflow)
+    jira_sub_mcp.add_tool(list_statuses)
+    jira_sub_mcp.add_tool(get_status)
+    jira_sub_mcp.add_tool(map_statuses)
+    jira_sub_mcp.add_tool(get_workflow_capabilities)
+    jira_sub_mcp.add_tool(get_workflow_rule_schemas)
+    jira_sub_mcp.add_tool(get_workflow_version)
+    jira_sub_mcp.add_tool(preview_workflow)
+    jira_sub_mcp.add_tool(get_workflow_scheme_draft)
+    jira_sub_mcp.add_tool(get_workflow_scheme_project_associations)
+    jira_sub_mcp.add_tool(get_workflow_scheme_required_mappings)
+    jira_sub_mcp.add_tool(get_workflow_schemes)
+    jira_sub_mcp.add_tool(list_workflows)
+    jira_sub_mcp.add_tool(list_workflow_versions)
+    jira_sub_mcp.add_tool(assign_workflow_scheme_to_project)
+    jira_sub_mcp.add_tool(apply_workflow_update)
+    jira_sub_mcp.add_tool(create_workflow_scheme_draft)
+    jira_sub_mcp.add_tool(diff_workflow)
+    jira_sub_mcp.add_tool(export_workflow)
+    jira_sub_mcp.add_tool(snapshot_workflow)
+    jira_sub_mcp.add_tool(publish_workflow_scheme_draft)
+    jira_sub_mcp.add_tool(update_workflow_scheme)
+    jira_sub_mcp.add_tool(update_workflow_scheme_draft)
+    jira_sub_mcp.add_tool(validate_workflow_scheme_update)
+    jira_sub_mcp.add_tool(validate_workflow_update)
     jira_sub_mcp.add_tool(get_link_types)
     jira_sub_mcp.add_tool(get_user_profile)
     jira_sub_mcp.add_tool(search_assignable_users)
@@ -666,6 +784,1145 @@ async def test_get_issue(jira_client, mock_jira_fetcher):
         comment_limit=10,
         properties=None,
         update_history=True,
+    )
+
+
+def _workflow_graph(description: str = "Original") -> dict[str, Any]:
+    """Return a small complete workflow graph for administration tool tests."""
+    return {
+        "id": "workflow-1",
+        "name": "Delivery workflow",
+        "description": description,
+        "version": {"id": "version-1", "versionNumber": 1},
+        "statuses": [
+            {
+                "layout": {"x": 0, "y": 0},
+                "properties": {},
+                "statusReference": "10000",
+            }
+        ],
+        "transitions": [
+            {
+                "id": "10",
+                "name": "Start",
+                "conditions": {
+                    "operation": "ALL",
+                    "conditions": [
+                        {
+                            "ruleKey": "future:condition",
+                            "parameters": {"field": "assignee"},
+                        }
+                    ],
+                },
+                "validators": [
+                    {
+                        "ruleKey": "future:validator",
+                        "parameters": {"field": "summary"},
+                    }
+                ],
+                "actions": [
+                    {
+                        "ruleKey": "future:action",
+                        "parameters": {"field": "priority"},
+                    }
+                ],
+                "triggers": [{"ruleKey": "future:trigger", "parameters": {"id": "1"}}],
+                "toStatusReference": "10000",
+                "type": "DIRECTED",
+            }
+        ],
+    }
+
+
+def _workflow_snapshot(graph: dict[str, Any]) -> dict[str, Any]:
+    """Return the complete workflow read snapshot used by server tests."""
+    return {"workflow": graph, "statuses": []}
+
+
+@pytest.mark.anyio
+async def test_list_statuses_returns_lossless_inventory(jira_client, mock_jira_fetcher):
+    """Status inventory is exposed as a read-only workflow-administration tool."""
+    inventory = {
+        "values": [
+            {
+                "id": "10000",
+                "name": "In Progress",
+                "scope": {"type": "GLOBAL"},
+                "statusCategory": "IN_PROGRESS",
+            }
+        ],
+        "isLast": True,
+    }
+    mock_jira_fetcher.list_statuses.return_value = inventory
+
+    response = await jira_client.call_tool(
+        "jira_list_statuses",
+        {"include_global_statuses": True, "max_results": 50},
+    )
+
+    assert json.loads(response.content[0].text) == inventory
+    mock_jira_fetcher.list_statuses.assert_called_once_with(
+        project_id=None,
+        include_global_statuses=True,
+        search_string=None,
+        status_category=None,
+        start_at=0,
+        max_results=50,
+    )
+
+
+@pytest.mark.anyio
+async def test_get_status_uses_exact_status_identifier(jira_client, mock_jira_fetcher):
+    """A singular status lookup keeps the supplied ID or name unmodified."""
+    status = {"id": "10000", "name": "In Progress"}
+    mock_jira_fetcher.get_status.return_value = status
+
+    response = await jira_client.call_tool(
+        "jira_get_status", {"status_id_or_name": "10000"}
+    )
+
+    assert json.loads(response.content[0].text) == status
+    mock_jira_fetcher.get_status.assert_called_once_with("10000")
+
+
+@pytest.mark.anyio
+async def test_map_statuses_parses_ids_without_coercing_them(
+    jira_client, mock_jira_fetcher
+):
+    """Status IDs are passed through as strings to preserve Jira's identifiers."""
+    status_map = {
+        "status_ids": ["10000", "10001"],
+        "workflows_by_status": {"10000": ["workflow-1"], "10001": []},
+        "projects_by_status": {"10000": ["100"], "10001": []},
+    }
+    mock_jira_fetcher.map_statuses.return_value = status_map
+
+    response = await jira_client.call_tool(
+        "jira_map_statuses",
+        {
+            "status_ids": '["10000", "10001"]',
+            "include_project_usages": True,
+        },
+    )
+
+    assert json.loads(response.content[0].text) == status_map
+    mock_jira_fetcher.map_statuses.assert_called_once_with(
+        status_ids=["10000", "10001"],
+        project_id=None,
+        include_global_statuses=True,
+        search_string=None,
+        status_category=None,
+        max_results=50,
+        include_project_usages=True,
+    )
+
+
+@pytest.mark.anyio
+async def test_map_statuses_accepts_repeated_list_ids(jira_client, mock_jira_fetcher):
+    """Repeated/list-valued MCP inputs use the same normalized ID list."""
+    mock_jira_fetcher.map_statuses.return_value = {"status_ids": ["10200", "3"]}
+
+    response = await jira_client.call_tool(
+        "jira_map_statuses",
+        {"status_ids": ["10200", "3"]},
+    )
+
+    assert json.loads(response.content[0].text) == {"status_ids": ["10200", "3"]}
+    mock_jira_fetcher.map_statuses.assert_called_once_with(
+        status_ids=["10200", "3"],
+        project_id=None,
+        include_global_statuses=True,
+        search_string=None,
+        status_category=None,
+        max_results=50,
+        include_project_usages=True,
+    )
+
+
+@pytest.mark.anyio
+async def test_export_workflow_returns_normalized_snapshot(
+    jira_client, mock_jira_fetcher
+):
+    """Workflow export must return the complete graph and a stable hash."""
+    mock_jira_fetcher.get_workflow_snapshot.return_value = _workflow_snapshot(
+        _workflow_graph()
+    )
+
+    response = await jira_client.call_tool(
+        "jira_export_workflow", {"workflow_id": "workflow-1"}
+    )
+
+    content = json.loads(response.content[0].text)
+    assert content["workflow"]["id"] == "workflow-1"
+    assert content["workflow"]["transitions"][0]["conditions"]["conditions"][0][
+        "ruleKey"
+    ] == ("future:condition")
+    assert len(content["hash"]) == 64
+    mock_jira_fetcher.get_workflow_snapshot.assert_called_once_with(
+        workflow_id="workflow-1", workflow_name=None
+    )
+
+
+def test_workflow_version_verification_preserves_rule_parameters():
+    """Verification must not erase nested rule parameters named version."""
+    from src.mcp_atlassian.servers.jira import _without_workflow_versions
+
+    payload = {
+        "version": {"id": "scheme-version", "versionNumber": 2},
+        "workflows": [
+            {
+                "version": {"id": "workflow-version", "versionNumber": 4},
+                "transitions": [
+                    {
+                        "actions": [
+                            {
+                                "ruleKey": "future:update",
+                                "parameters": {"version": "preserve-me"},
+                            }
+                        ]
+                    }
+                ],
+            }
+        ],
+    }
+
+    result = _without_workflow_versions(payload)
+
+    assert "version" not in result
+    assert "version" not in result["workflows"][0]
+    assert (
+        result["workflows"][0]["transitions"][0]["actions"][0]["parameters"]["version"]
+        == "preserve-me"
+    )
+
+
+@pytest.mark.anyio
+async def test_diff_workflow_returns_empty_diff_for_unchanged_candidate(
+    jira_client, mock_jira_fetcher
+):
+    """An unchanged workflow must produce an empty diff through MCP."""
+    current = _workflow_graph()
+    mock_jira_fetcher.get_workflow_snapshot.return_value = _workflow_snapshot(current)
+
+    response = await jira_client.call_tool(
+        "jira_diff_workflow",
+        {"workflow_id": "workflow-1", "candidate_workflow": json.dumps(current)},
+    )
+
+    content = json.loads(response.content[0].text)
+    assert content["diff"] == []
+    assert content["write_performed"] is False
+
+
+@pytest.mark.anyio
+async def test_validate_workflow_update_is_non_mutating(jira_client, mock_jira_fetcher):
+    """Validation must return Jira's result without calling apply."""
+    payload = {"statuses": [], "workflows": [_workflow_graph("Candidate")]}
+    mock_jira_fetcher.validate_workflow_update.return_value = {
+        "valid": True,
+        "errors": [],
+        "warnings": [],
+    }
+
+    response = await jira_client.call_tool(
+        "jira_validate_workflow_update",
+        {"update_payload": json.dumps(payload)},
+    )
+
+    content = json.loads(response.content[0].text)
+    assert content["write_performed"] is False
+    assert content["validation"]["valid"] is True
+    mock_jira_fetcher.validate_workflow_update.assert_called_once_with(
+        payload, ["ERROR", "WARNING"]
+    )
+    mock_jira_fetcher.apply_workflow_update.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_apply_workflow_update_allows_omitted_top_level_status_edits(
+    jira_client, mock_jira_fetcher
+):
+    """Workflow graph edits can reuse global statuses without editing them."""
+    before = _workflow_graph()
+    after = _workflow_graph("Candidate")
+    payload = {"workflows": [after]}
+    global_status = {
+        "description": "",
+        "id": "10000",
+        "name": "To Do",
+        "scope": {"type": "GLOBAL"},
+        "statusCategory": "TODO",
+        "statusReference": "10000",
+    }
+    mock_jira_fetcher.get_workflow_snapshot.side_effect = [
+        {"workflow": before, "statuses": [global_status]},
+        {"workflow": after, "statuses": [global_status]},
+    ]
+    mock_jira_fetcher.get_workflow_capabilities.return_value = {
+        "systemRules": [
+            {"ruleKey": "future:condition"},
+            {"ruleKey": "future:validator"},
+            {"ruleKey": "future:action"},
+            {"ruleKey": "future:trigger"},
+        ]
+    }
+    mock_jira_fetcher.validate_workflow_update.return_value = {
+        "valid": True,
+        "errors": [],
+    }
+    mock_jira_fetcher.apply_workflow_update.return_value = {"updated": True}
+
+    response = await jira_client.call_tool(
+        "jira_apply_workflow_update",
+        {
+            "workflow_id": "workflow-1",
+            "update_payload": json.dumps(payload),
+        },
+    )
+
+    content = json.loads(response.content[0].text)
+    assert content["write_performed"] is True
+    assert content["verification"]["verified"] is True
+    assert content["version_before"] == 1
+    assert content["version_after"] == 1
+    assert content["change_counts"]["replace"] == 1
+    assert content["errors"] == []
+    assert len(response.content[0].text) < 2048
+    mock_jira_fetcher.validate_workflow_update.assert_called_once_with(
+        payload, ["ERROR", "WARNING"]
+    )
+    mock_jira_fetcher.apply_workflow_update.assert_called_once_with(payload)
+
+
+@pytest.mark.anyio
+async def test_apply_workflow_update_noop_makes_no_write(
+    jira_client, mock_jira_fetcher
+):
+    """An unchanged workflow must skip validation and the update endpoint."""
+    current = _workflow_graph()
+    payload = {"statuses": [], "workflows": [current]}
+    mock_jira_fetcher.get_workflow_snapshot.return_value = _workflow_snapshot(current)
+
+    response = await jira_client.call_tool(
+        "jira_apply_workflow_update",
+        {
+            "workflow_id": "workflow-1",
+            "update_payload": json.dumps(payload),
+        },
+    )
+
+    content = json.loads(response.content[0].text)
+    assert content["diff"] == []
+    assert content["write_performed"] is False
+    mock_jira_fetcher.validate_workflow_update.assert_not_called()
+    mock_jira_fetcher.apply_workflow_update.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_apply_workflow_update_validates_applies_and_verifies(
+    jira_client, mock_jira_fetcher
+):
+    """A supported change must validate, apply, reread, and verify."""
+    before = _workflow_graph()
+    after = _workflow_graph("Candidate")
+    payload = {"statuses": [], "workflows": [after]}
+    mock_jira_fetcher.get_workflow_snapshot.side_effect = [
+        _workflow_snapshot(before),
+        _workflow_snapshot(after),
+    ]
+    mock_jira_fetcher.get_workflow_capabilities.return_value = {
+        "systemRules": [
+            {"ruleKey": "future:condition"},
+            {"ruleKey": "future:validator"},
+            {"ruleKey": "future:action"},
+            {"ruleKey": "future:trigger"},
+        ]
+    }
+    mock_jira_fetcher.validate_workflow_update.return_value = {
+        "valid": True,
+        "errors": [],
+        "warnings": [],
+    }
+    mock_jira_fetcher.apply_workflow_update.return_value = {"updated": True}
+
+    response = await jira_client.call_tool(
+        "jira_apply_workflow_update",
+        {
+            "workflow_id": "workflow-1",
+            "update_payload": json.dumps(payload),
+        },
+    )
+
+    content = json.loads(response.content[0].text)
+    assert content["write_performed"] is True
+    assert content["verification"]["verified"] is True
+    mock_jira_fetcher.validate_workflow_update.assert_called_once_with(
+        payload, ["ERROR", "WARNING"]
+    )
+    mock_jira_fetcher.apply_workflow_update.assert_called_once_with(payload)
+    assert mock_jira_fetcher.get_workflow_snapshot.call_count == 2
+
+
+@pytest.mark.anyio
+async def test_apply_workflow_update_offloads_blocking_jira_calls(
+    jira_client, mock_jira_fetcher, monkeypatch
+):
+    """Workflow administration must not execute blocking client calls on the loop."""
+    before = _workflow_graph()
+    after = _workflow_graph("Candidate")
+    payload = {"statuses": [], "workflows": [after]}
+    mock_jira_fetcher.get_workflow_snapshot.side_effect = [
+        _workflow_snapshot(before),
+        _workflow_snapshot(after),
+    ]
+    mock_jira_fetcher.get_workflow_capabilities.return_value = {
+        "systemRules": [
+            {"ruleKey": "future:condition"},
+            {"ruleKey": "future:validator"},
+            {"ruleKey": "future:action"},
+            {"ruleKey": "future:trigger"},
+        ]
+    }
+    mock_jira_fetcher.validate_workflow_update.return_value = {
+        "valid": True,
+        "errors": [],
+    }
+    mock_jira_fetcher.apply_workflow_update.return_value = {"updated": True}
+    offloaded: list[str] = []
+
+    async def fake_run_fetcher_call(func, /, *args, **kwargs):
+        offloaded.append(getattr(func, "__name__", func._mock_name))
+        return func(*args, **kwargs)
+
+    monkeypatch.setattr(
+        "src.mcp_atlassian.servers.jira.run_fetcher_call",
+        fake_run_fetcher_call,
+    )
+
+    response = await jira_client.call_tool(
+        "jira_apply_workflow_update",
+        {"workflow_id": "workflow-1", "update_payload": json.dumps(payload)},
+    )
+
+    assert json.loads(response.content[0].text)["verification"]["verified"] is True
+    assert offloaded == [
+        "get_workflow_snapshot",
+        "get_workflow_capabilities",
+        "validate_workflow_update",
+        "apply_workflow_update",
+        "get_workflow_snapshot",
+    ]
+
+
+@pytest.mark.anyio
+async def test_apply_workflow_update_rejects_stale_version_without_write(
+    jira_client, mock_jira_fetcher
+):
+    """A stale snapshot must not be sent to Jira for validation or apply."""
+    current = _workflow_graph()
+    candidate = _workflow_graph("Candidate")
+    candidate["version"] = {"id": "version-1", "versionNumber": 0}
+    mock_jira_fetcher.get_workflow_snapshot.return_value = _workflow_snapshot(current)
+
+    response = await jira_client.call_tool(
+        "jira_apply_workflow_update",
+        {
+            "workflow_id": "workflow-1",
+            "update_payload": json.dumps({"statuses": [], "workflows": [candidate]}),
+        },
+    )
+
+    content = json.loads(response.content[0].text)
+    assert content["write_performed"] is False
+    assert content["error"]["type"] == "stale_workflow_version"
+    mock_jira_fetcher.validate_workflow_update.assert_not_called()
+    mock_jira_fetcher.apply_workflow_update.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_apply_workflow_update_fails_closed_on_unsupported_rule(
+    jira_client, mock_jira_fetcher
+):
+    """Unsupported rule validation errors must never reach the write endpoint."""
+    before = _workflow_graph()
+    after = _workflow_graph("Candidate")
+    after["transitions"][0]["validators"] = [
+        {"ruleKey": "unsupported:validator", "parameters": {}}
+    ]
+    payload = {"statuses": [], "workflows": [after]}
+    mock_jira_fetcher.get_workflow_snapshot.return_value = _workflow_snapshot(before)
+    mock_jira_fetcher.get_workflow_capabilities.return_value = {
+        "systemRules": [
+            {"ruleKey": "future:condition"},
+            {"ruleKey": "future:validator"},
+            {"ruleKey": "future:action"},
+            {"ruleKey": "future:trigger"},
+        ]
+    }
+
+    response = await jira_client.call_tool(
+        "jira_apply_workflow_update",
+        {
+            "workflow_id": "workflow-1",
+            "update_payload": json.dumps(payload),
+        },
+    )
+
+    content = json.loads(response.content[0].text)
+    assert content["write_performed"] is False
+    assert content["error"]["type"] == "unsupported_workflow_rule"
+    mock_jira_fetcher.validate_workflow_update.assert_not_called()
+    mock_jira_fetcher.apply_workflow_update.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_apply_workflow_update_fails_closed_on_incomplete_validation(
+    jira_client, mock_jira_fetcher
+):
+    """A malformed validation response must not authorize a write."""
+    before = _workflow_graph()
+    after = _workflow_graph("Candidate")
+    payload = {"statuses": [], "workflows": [after]}
+    mock_jira_fetcher.get_workflow_snapshot.return_value = _workflow_snapshot(before)
+    mock_jira_fetcher.validate_workflow_update.return_value = {"errors": "malformed"}
+
+    response = await jira_client.call_tool(
+        "jira_apply_workflow_update",
+        {
+            "workflow_id": "workflow-1",
+            "update_payload": json.dumps(payload),
+        },
+    )
+
+    content = json.loads(response.content[0].text)
+    assert content["write_performed"] is False
+    assert content["error"]["type"] == "workflow_validation_failed"
+    mock_jira_fetcher.apply_workflow_update.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_apply_workflow_update_accepts_validation_without_optional_errors(
+    jira_client, mock_jira_fetcher
+):
+    """The official validation error list is optional when no errors exist."""
+    before = _workflow_graph()
+    after = _workflow_graph("Candidate")
+    payload = {"statuses": [], "workflows": [after]}
+    mock_jira_fetcher.get_workflow_snapshot.side_effect = [
+        _workflow_snapshot(before),
+        _workflow_snapshot(after),
+    ]
+    mock_jira_fetcher.get_workflow_capabilities.return_value = {
+        "systemRules": [
+            {"ruleKey": "future:condition"},
+            {"ruleKey": "future:validator"},
+            {"ruleKey": "future:action"},
+            {"ruleKey": "future:trigger"},
+        ]
+    }
+    mock_jira_fetcher.validate_workflow_update.return_value = {"warnings": []}
+    mock_jira_fetcher.apply_workflow_update.return_value = {"updated": True}
+
+    response = await jira_client.call_tool(
+        "jira_apply_workflow_update",
+        {
+            "workflow_id": "workflow-1",
+            "update_payload": json.dumps(payload),
+        },
+    )
+
+    content = json.loads(response.content[0].text)
+    assert content["write_performed"] is True
+    assert content["verification"]["verified"] is True
+
+
+@pytest.mark.anyio
+async def test_apply_workflow_update_rejects_explicitly_non_editable_workflow(
+    jira_client, mock_jira_fetcher
+):
+    """An explicit Jira editability denial must prevent validation and writes."""
+    before = _workflow_graph()
+    before["isEditable"] = False
+    after = _workflow_graph("Candidate")
+    payload = {"statuses": [], "workflows": [after]}
+    mock_jira_fetcher.get_workflow_snapshot.return_value = _workflow_snapshot(before)
+
+    response = await jira_client.call_tool(
+        "jira_apply_workflow_update",
+        {
+            "workflow_id": "workflow-1",
+            "update_payload": json.dumps(payload),
+        },
+    )
+
+    content = json.loads(response.content[0].text)
+    assert content["write_performed"] is False
+    assert content["error"]["type"] == "workflow_not_editable"
+    mock_jira_fetcher.validate_workflow_update.assert_not_called()
+    mock_jira_fetcher.apply_workflow_update.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_workflow_scheme_update_rereads_and_verifies(
+    jira_client, mock_jira_fetcher
+):
+    """Scheme updates must return a structured verification result."""
+    before = {
+        "id": "scheme-1",
+        "name": "Delivery scheme",
+        "description": "Original",
+        "version": {"id": "scheme-version-1", "versionNumber": 1},
+        "workflowsForIssueTypes": [],
+    }
+    candidate = {**before, "description": "Updated"}
+    reread = {**candidate, "version": {"id": "scheme-version-2", "versionNumber": 2}}
+    mock_jira_fetcher.read_workflow_schemes.side_effect = [[before], [reread]]
+    mock_jira_fetcher.workflow_scheme_update_projection.side_effect = [before, reread]
+    mock_jira_fetcher.update_workflow_scheme.return_value = {"updated": True}
+
+    response = await jira_client.call_tool(
+        "jira_update_workflow_scheme",
+        {"update_payload": json.dumps(candidate)},
+    )
+
+    content = json.loads(response.content[0].text)
+    assert content["write_performed"] is True
+    assert content["verification"]["verified"] is True
+    mock_jira_fetcher.update_workflow_scheme.assert_called_once_with(candidate)
+    assert mock_jira_fetcher.read_workflow_schemes.call_count == 2
+
+
+@pytest.mark.anyio
+async def test_workflow_scheme_update_reports_unverified_reread(
+    jira_client, mock_jira_fetcher
+):
+    """An accepted scheme write remains explicitly unverified on incomplete reread."""
+    before = {
+        "id": "scheme-1",
+        "name": "Delivery scheme",
+        "description": "Original",
+        "version": {"id": "scheme-version-1", "versionNumber": 1},
+        "workflowsForIssueTypes": [],
+    }
+    candidate = {**before, "description": "Updated"}
+    mock_jira_fetcher.read_workflow_schemes.side_effect = [[before], []]
+    mock_jira_fetcher.workflow_scheme_update_projection.return_value = before
+    mock_jira_fetcher.update_workflow_scheme.return_value = {"updated": True}
+
+    response = await jira_client.call_tool(
+        "jira_update_workflow_scheme",
+        {"update_payload": json.dumps(candidate)},
+    )
+
+    content = json.loads(response.content[0].text)
+    assert content["write_performed"] is True
+    assert content["verification"]["verified"] is False
+    assert "reread returned 0 schemes" in content["verification"]["reason"]
+
+
+@pytest.mark.anyio
+async def test_validate_workflow_scheme_update_is_non_mutating(
+    jira_client, mock_jira_fetcher
+):
+    """Scheme validation is available as a read-only local preflight."""
+    before = {
+        "id": "scheme-1",
+        "name": "Delivery scheme",
+        "description": "Original",
+        "version": {"id": "scheme-version-1", "versionNumber": 1},
+        "workflowsForIssueTypes": [],
+    }
+    candidate = {**before, "description": "Updated"}
+    mock_jira_fetcher.read_workflow_schemes.return_value = [before]
+    mock_jira_fetcher.workflow_scheme_update_projection.return_value = before
+
+    response = await jira_client.call_tool(
+        "jira_validate_workflow_scheme_update",
+        {"update_payload": json.dumps(candidate)},
+    )
+
+    content = json.loads(response.content[0].text)
+    assert content["write_performed"] is False
+    assert content["validation"]["official_validation_endpoint"] is False
+    assert content["verification"]["reason"] == "validate_only"
+    mock_jira_fetcher.update_workflow_scheme.assert_not_called()
+    mock_jira_fetcher.get_required_workflow_scheme_mappings.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_update_workflow_scheme_rejects_pending_task_without_write(
+    jira_client, mock_jira_fetcher
+):
+    """A scheme task reported by Jira blocks a concurrent immediate update."""
+    before = {
+        "id": "scheme-1",
+        "name": "Delivery scheme",
+        "description": "Original",
+        "version": {"id": "scheme-version-1", "versionNumber": 1},
+        "taskId": "task-1",
+        "workflowsForIssueTypes": [],
+    }
+    candidate = {**before, "description": "Updated"}
+    mock_jira_fetcher.read_workflow_schemes.return_value = [before]
+    mock_jira_fetcher.workflow_scheme_update_projection.return_value = {
+        key: value for key, value in before.items() if key != "taskId"
+    }
+
+    response = await jira_client.call_tool(
+        "jira_update_workflow_scheme",
+        {"update_payload": json.dumps(candidate)},
+    )
+
+    content = json.loads(response.content[0].text)
+    assert content["write_performed"] is False
+    assert content["error"]["type"] == "pending_workflow_scheme_task"
+    mock_jira_fetcher.update_workflow_scheme.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_update_workflow_scheme_rejects_incomplete_candidate_before_read(
+    jira_client, mock_jira_fetcher
+):
+    """Incomplete scheme candidates must not be mistaken for no-op updates."""
+    candidate = {
+        "id": "scheme-1",
+        "version": {"id": "scheme-version-1", "versionNumber": 1},
+    }
+
+    with pytest.raises(ToolError, match="missing required keys"):
+        await jira_client.call_tool(
+            "jira_update_workflow_scheme",
+            {"update_payload": json.dumps(candidate)},
+        )
+
+    mock_jira_fetcher.read_workflow_schemes.assert_not_called()
+    mock_jira_fetcher.update_workflow_scheme.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_create_workflow_scheme_draft_noop_makes_no_write(
+    jira_client, mock_jira_fetcher
+):
+    """An existing draft must not be recreated."""
+    existing = {"id": "scheme-1", "draft": True}
+    mock_jira_fetcher.get_workflow_scheme_draft.return_value = existing
+
+    response = await jira_client.call_tool(
+        "jira_create_workflow_scheme_draft", {"scheme_id": "scheme-1"}
+    )
+
+    content = json.loads(response.content[0].text)
+    assert content["write_performed"] is False
+    assert content["verification"]["reason"] == "already_exists"
+    mock_jira_fetcher.create_workflow_scheme_draft.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_create_workflow_scheme_draft_reports_failed_reread(
+    jira_client, mock_jira_fetcher
+):
+    """Draft creation must not claim verification when Jira returns no draft."""
+    not_found = HTTPError("draft not found")
+    not_found.response = MagicMock(status_code=404)
+    mock_jira_fetcher.get_workflow_scheme_draft.side_effect = [not_found, {}]
+    mock_jira_fetcher.create_workflow_scheme_draft.return_value = {"created": True}
+
+    response = await jira_client.call_tool(
+        "jira_create_workflow_scheme_draft", {"scheme_id": "scheme-1"}
+    )
+
+    content = json.loads(response.content[0].text)
+    assert content["write_performed"] is True
+    assert content["verification"]["verified"] is False
+
+
+@pytest.mark.anyio
+async def test_update_workflow_scheme_draft_rereads_and_verifies(
+    jira_client, mock_jira_fetcher
+):
+    """Draft updates must compare, write once, reread, and verify."""
+    before = {"id": "scheme-1", "draft": True, "description": "Original"}
+    payload = {"description": "Updated"}
+    after = {**before, "description": "Updated"}
+    mock_jira_fetcher.get_workflow_scheme_draft.side_effect = [before, after]
+    mock_jira_fetcher.update_workflow_scheme_draft.return_value = after
+
+    response = await jira_client.call_tool(
+        "jira_update_workflow_scheme_draft",
+        {"scheme_id": "scheme-1", "update_payload": json.dumps(payload)},
+    )
+
+    content = json.loads(response.content[0].text)
+    assert content["write_performed"] is True
+    assert content["verification"]["verified"] is True
+    mock_jira_fetcher.update_workflow_scheme_draft.assert_called_once_with(
+        "scheme-1", payload
+    )
+    assert mock_jira_fetcher.get_workflow_scheme_draft.call_count == 2
+
+
+@pytest.mark.anyio
+async def test_publish_workflow_scheme_draft_validation_only_makes_no_write(
+    jira_client, mock_jira_fetcher
+):
+    """The official publish validation mode must not reread or claim a write."""
+    draft = {"id": "scheme-1", "draft": True}
+    options = {"statusMappings": []}
+    mock_jira_fetcher.get_workflow_scheme_draft.return_value = draft
+    mock_jira_fetcher.publish_workflow_scheme_draft.return_value = {
+        "status_code": 204,
+        "validateOnly": True,
+    }
+
+    response = await jira_client.call_tool(
+        "jira_publish_workflow_scheme_draft",
+        {
+            "scheme_id": "scheme-1",
+            "mapping_options": json.dumps(options),
+            "validate_only": True,
+        },
+    )
+
+    content = json.loads(response.content[0].text)
+    assert content["write_performed"] is False
+    assert content["verification"]["reason"] == "validate_only"
+    mock_jira_fetcher.publish_workflow_scheme_draft.assert_called_once_with(
+        "scheme-1", options, validate_only=True
+    )
+    mock_jira_fetcher.read_workflow_schemes.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_publish_workflow_scheme_draft_verifies_draft_absence(
+    jira_client, mock_jira_fetcher
+):
+    """A publish is verified by rereading both the active scheme and draft."""
+    draft = {"id": "scheme-1", "draft": True}
+    not_found = HTTPError("draft not found")
+    not_found.response = MagicMock(status_code=404)
+    mock_jira_fetcher.get_workflow_scheme_draft.side_effect = [draft, not_found]
+    mock_jira_fetcher.publish_workflow_scheme_draft.return_value = {
+        "location": "https://test.atlassian.net/rest/api/3/task/task-1",
+        "status_code": 303,
+    }
+    mock_jira_fetcher.wait_for_task.return_value = {"status": "COMPLETE"}
+    mock_jira_fetcher.read_workflow_schemes.return_value = [{"id": "scheme-1"}]
+
+    response = await jira_client.call_tool(
+        "jira_publish_workflow_scheme_draft",
+        {
+            "scheme_id": "scheme-1",
+            "mapping_options": json.dumps({"statusMappings": []}),
+        },
+    )
+
+    content = json.loads(response.content[0].text)
+    assert content["write_performed"] is True
+    assert content["verification"]["verified"] is True
+    assert content["verification"]["remaining_draft"] is None
+    mock_jira_fetcher.wait_for_task.assert_called_once_with("task-1")
+
+
+@pytest.mark.anyio
+async def test_required_workflow_scheme_mappings_are_read_only(
+    jira_client, mock_jira_fetcher
+):
+    """Required status mapping inspection must not invoke a write operation."""
+    payload = {
+        "id": "scheme-1",
+        "workflowsForIssueTypes": [
+            {"issueTypeIds": ["10000"], "workflowId": "workflow-2"}
+        ],
+    }
+    mappings = {
+        "statusMappingsByIssueTypes": [{"issueTypeId": "10000", "statusIds": ["1"]}]
+    }
+    mock_jira_fetcher.get_required_workflow_scheme_mappings.return_value = mappings
+
+    response = await jira_client.call_tool(
+        "jira_get_workflow_scheme_required_mappings",
+        {"mapping_payload": json.dumps(payload)},
+    )
+
+    assert json.loads(response.content[0].text) == mappings
+    mock_jira_fetcher.get_required_workflow_scheme_mappings.assert_called_once_with(
+        payload
+    )
+    mock_jira_fetcher.update_workflow_scheme.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_assign_workflow_scheme_to_project_noop_makes_no_write(
+    jira_client, mock_jira_fetcher
+):
+    """An already-correct project mapping must not call Jira's PUT endpoint."""
+    associations = {
+        "values": [
+            {
+                "projectIds": ["10000"],
+                "workflowScheme": {"id": "scheme-1"},
+            }
+        ]
+    }
+    mock_jira_fetcher.get_workflow_scheme_project_associations.return_value = (
+        associations
+    )
+
+    response = await jira_client.call_tool(
+        "jira_assign_workflow_scheme_to_project",
+        {"project_id": "10000", "workflow_scheme_id": "scheme-1"},
+    )
+
+    content = json.loads(response.content[0].text)
+    assert content["write_performed"] is False
+    assert content["verification"]["reason"] == "no_op"
+    mock_jira_fetcher.assign_workflow_scheme_to_project.assert_not_called()
+
+
+def test_workflow_scheme_project_ids_must_be_a_list() -> None:
+    """Malformed association project IDs must not crash mapping inspection."""
+    from src.mcp_atlassian.servers.jira import _workflow_scheme_id_for_project
+
+    assert (
+        _workflow_scheme_id_for_project(
+            {"values": [{"projectIds": 10000, "workflowScheme": {"id": "scheme-1"}}]},
+            "10000",
+        )
+        is None
+    )
+
+
+def test_task_id_extraction_requires_a_task_response() -> None:
+    """Ordinary Jira responses with an ID must not trigger task polling."""
+    from src.mcp_atlassian.servers.jira import _task_id_from_response
+
+    assert _task_id_from_response({"id": "scheme-1", "status": "ACTIVE"}) is None
+    assert _task_id_from_response({"id": "task-1", "status": "ENQUEUED"}) == "task-1"
+
+
+@pytest.mark.anyio
+async def test_assign_workflow_scheme_to_project_rereads_and_verifies(
+    jira_client, mock_jira_fetcher
+):
+    """A project mapping write must be followed by an association reread."""
+    before = {
+        "values": [{"projectIds": ["10000"], "workflowScheme": {"id": "scheme-1"}}]
+    }
+    after = {
+        "values": [{"projectIds": ["10000"], "workflowScheme": {"id": "scheme-2"}}]
+    }
+    mock_jira_fetcher.get_workflow_scheme_project_associations.side_effect = [
+        before,
+        after,
+    ]
+    mock_jira_fetcher.assign_workflow_scheme_to_project.return_value = None
+
+    response = await jira_client.call_tool(
+        "jira_assign_workflow_scheme_to_project",
+        {"project_id": "10000", "workflow_scheme_id": "scheme-2"},
+    )
+
+    content = json.loads(response.content[0].text)
+    assert content["write_performed"] is True
+    assert content["verification"]["verified"] is True
+    mock_jira_fetcher.assign_workflow_scheme_to_project.assert_called_once_with(
+        "10000", "scheme-2"
+    )
+    assert mock_jira_fetcher.get_workflow_scheme_project_associations.call_count == 2
+
+
+@pytest.mark.anyio
+async def test_get_board_configuration_is_read_only(jira_client, mock_jira_fetcher):
+    """Native board configuration is exposed for inspection only."""
+    mock_jira_fetcher.get_board_configuration.return_value = {
+        "columnConfig": {"columns": []},
+        "estimation": {"type": "storyPoints"},
+    }
+
+    response = await jira_client.call_tool(
+        "jira_get_board_configuration", {"board_id": 100}
+    )
+
+    content = json.loads(response.content[0].text)
+    assert content["columnConfig"]["columns"] == []
+    mock_jira_fetcher.get_board_configuration.assert_called_once_with(100)
+
+
+@pytest.mark.anyio
+async def test_toggle_board_feature_rereads_and_verifies(
+    jira_client, mock_jira_fetcher
+):
+    """Supported board feature writes must reread the feature state."""
+    mock_jira_fetcher.get_board_features.side_effect = [
+        {"features": [{"boardFeature": "SIMPLE_ROADMAP", "state": "DISABLED"}]},
+        {"features": [{"boardFeature": "SIMPLE_ROADMAP", "state": "ENABLED"}]},
+    ]
+    mock_jira_fetcher.toggle_board_feature.return_value = {
+        "features": [{"boardFeature": "SIMPLE_ROADMAP", "state": "ENABLED"}]
+    }
+
+    response = await jira_client.call_tool(
+        "jira_toggle_board_feature",
+        {"board_id": 100, "feature": "SIMPLE_ROADMAP", "enabling": True},
+    )
+
+    content = json.loads(response.content[0].text)
+    assert content["write_performed"] is True
+    assert content["verification"]["verified"] is True
+    mock_jira_fetcher.toggle_board_feature.assert_called_once_with(
+        100, "SIMPLE_ROADMAP", enabling=True
+    )
+
+
+@pytest.mark.anyio
+async def test_toggle_board_feature_respects_jira_toggle_lock(
+    jira_client, mock_jira_fetcher
+):
+    """A toggle-locked feature must not be sent to the feature PUT endpoint."""
+    mock_jira_fetcher.get_board_features.return_value = {
+        "features": [
+            {
+                "boardFeature": "SIMPLE_ROADMAP",
+                "state": "DISABLED",
+                "toggleLocked": True,
+            }
+        ]
+    }
+
+    with pytest.raises(ToolError, match="toggle-locked"):
+        await jira_client.call_tool(
+            "jira_toggle_board_feature",
+            {"board_id": 100, "feature": "SIMPLE_ROADMAP", "enabling": True},
+        )
+
+    mock_jira_fetcher.toggle_board_feature.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_set_board_property_skips_identical_json_value(
+    jira_client, mock_jira_fetcher
+):
+    """Identical typed board properties must not cause a PUT."""
+    mock_jira_fetcher.get_board_property.return_value = {
+        "key": "admin.snapshot",
+        "value": {"owner": "mcp"},
+    }
+
+    response = await jira_client.call_tool(
+        "jira_set_board_property",
+        {
+            "board_id": 100,
+            "property_key": "admin.snapshot",
+            "value": '{"owner":"mcp"}',
+        },
+    )
+
+    content = json.loads(response.content[0].text)
+    assert content["write_performed"] is False
+    mock_jira_fetcher.set_board_property.assert_not_called()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "value, message",
+    [
+        ("null", "must not be null"),
+        (json.dumps("x" * 32769), "32768-byte"),
+    ],
+)
+async def test_set_board_property_rejects_invalid_or_oversized_values(
+    jira_client, mock_jira_fetcher, value, message
+):
+    """Board properties must satisfy Jira's typed-value constraints locally."""
+    with pytest.raises(ToolError, match=message):
+        await jira_client.call_tool(
+            "jira_set_board_property",
+            {"board_id": 100, "property_key": "admin.snapshot", "value": value},
+        )
+
+    mock_jira_fetcher.get_board_property.assert_not_called()
+    mock_jira_fetcher.set_board_property.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_set_project_feature_state_rereads_and_verifies(
+    jira_client, mock_jira_fetcher
+):
+    """Project feature writes remain separate from workflow mappings."""
+    mock_jira_fetcher.get_project_features.side_effect = [
+        {"features": [{"featureKey": "jsw.classic.backlog", "state": "DISABLED"}]},
+        {"features": [{"featureKey": "jsw.classic.backlog", "state": "ENABLED"}]},
+    ]
+    mock_jira_fetcher.set_project_feature_state.return_value = {
+        "featureKey": "jsw.classic.backlog",
+        "state": "ENABLED",
+    }
+
+    response = await jira_client.call_tool(
+        "jira_set_project_feature_state",
+        {
+            "project_id_or_key": "PROJ",
+            "feature_key": "jsw.classic.backlog",
+            "state": "ENABLED",
+        },
+    )
+
+    content = json.loads(response.content[0].text)
+    assert content["write_performed"] is True
+    assert content["verification"]["verified"] is True
+    mock_jira_fetcher.set_project_feature_state.assert_called_once_with(
+        "PROJ", "jsw.classic.backlog", "ENABLED"
+    )
+
+
+@pytest.mark.anyio
+async def test_set_project_feature_state_rejects_unknown_state(
+    jira_client, mock_jira_fetcher
+):
+    """Project feature writes validate their finite state vocabulary locally."""
+    with pytest.raises(ToolError, match="ENABLED or DISABLED"):
+        await jira_client.call_tool(
+            "jira_set_project_feature_state",
+            {
+                "project_id_or_key": "PROJ",
+                "feature_key": "jsw.classic.backlog",
+                "state": "ON",
+            },
+        )
+
+    mock_jira_fetcher.get_project_features.assert_not_called()
+    mock_jira_fetcher.set_project_feature_state.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_transition_issue_with_update_data(jira_client, mock_jira_fetcher):
+    """Test transition update data is parsed and forwarded to JiraFetcher."""
+    mock_jira_fetcher.get_available_transitions.return_value = [
+        {"id": "31", "name": "Done"}
+    ]
+    transitioned_issue = MagicMock()
+    transitioned_issue.to_simplified_dict.return_value = {"key": "TEST-123"}
+    mock_jira_fetcher.transition_issue.return_value = transitioned_issue
+
+    response = await jira_client.call_tool(
+        "jira_transition_issue",
+        {
+            "issue_key": "TEST-123",
+            "transition_id": "31",
+            "fields": '{"resolution": {"name": "Done"}}',
+            "comment": "Completed",
+            "update_data": '{"worklog": [{"add": {"timeSpent": "1h"}}]}',
+        },
+    )
+
+    result = json.loads(response.content[0].text)
+    assert result["message"] == "Issue TEST-123 transitioned successfully"
+    mock_jira_fetcher.transition_issue.assert_called_once_with(
+        issue_key="TEST-123",
+        transition_id="31",
+        fields={"resolution": {"name": "Done"}},
+        comment="Completed",
+        update_data={"worklog": [{"add": {"timeSpent": "1h"}}]},
     )
 
 
@@ -906,6 +2163,25 @@ async def test_create_customer_request(jira_client, mock_jira_fetcher):
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("request_field_values", ["", " \t\n"])
+async def test_create_customer_request_rejects_blank_field_values(
+    jira_client, mock_jira_fetcher, request_field_values
+):
+    """Customer requests require non-blank request field values."""
+    with pytest.raises(ToolError, match="request_field_values is not valid JSON"):
+        await jira_client.call_tool(
+            "jira_create_customer_request",
+            {
+                "service_desk_id": "4",
+                "request_type_id": "23",
+                "request_field_values": request_field_values,
+            },
+        )
+
+    mock_jira_fetcher.create_customer_request.assert_not_called()
+
+
+@pytest.mark.anyio
 async def test_create_customer_request_with_attachments(jira_client, mock_jira_fetcher):
     """Customer request tool should forward parsed base64 attachments."""
     mock_jira_fetcher.create_customer_request.return_value = JiraCustomerRequest(
@@ -1079,20 +2355,22 @@ async def test_create_issue_accepts_json_string(jira_client, mock_jira_fetcher):
     )
 
 
+@pytest.mark.parametrize("additional_fields", ["", " \t\n"])
 @pytest.mark.anyio
-async def test_create_issue_additional_fields_empty_string(jira_client):
-    """Test that empty string additional_fields raises ToolError."""
-    with pytest.raises(ToolError) as excinfo:
-        await jira_client.call_tool(
-            "jira_create_issue",
-            {
-                "project_key": "TEST",
-                "summary": "Test issue",
-                "issue_type": "Task",
-                "additional_fields": "",
-            },
-        )
-    assert "not valid JSON" in str(excinfo.value)
+async def test_create_issue_additional_fields_blank_string(
+    jira_client, mock_jira_fetcher, additional_fields
+):
+    """Test that blank additional_fields is treated as unset."""
+    await jira_client.call_tool(
+        "jira_create_issue",
+        {
+            "project_key": "TEST",
+            "summary": "Test issue",
+            "issue_type": "Task",
+            "additional_fields": additional_fields,
+        },
+    )
+    assert "labels" not in mock_jira_fetcher.create_issue.call_args[1]
 
 
 @pytest.mark.anyio
@@ -1125,6 +2403,86 @@ async def test_create_issue_additional_fields_non_dict_json(jira_client):
             },
         )
     assert "not a JSON object" in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    ("components", "extra_components", "expected"),
+    [
+        (None, [{"id": "10688"}], [{"id": "10688"}]),
+        ("Frontend", [{"id": "10688"}], ["Frontend", {"id": "10688"}]),
+        ("Frontend", "API, UI", ["Frontend", "API", "UI"]),
+    ],
+    ids=["ids_only", "param_and_ids", "param_and_names"],
+)
+@pytest.mark.anyio
+async def test_create_issue_components_in_additional_fields(
+    jira_client, mock_jira_fetcher, components, extra_components, expected
+):
+    """components in additional_fields no longer collides with the parameter.
+
+    Regression test for #1796 (got multiple values for keyword argument).
+    """
+    args = {
+        "project_key": "TEST",
+        "summary": "Test issue",
+        "issue_type": "Task",
+        "additional_fields": json.dumps(
+            {"components": extra_components, "labels": ["x"]}
+        ),
+    }
+    if components is not None:
+        args["components"] = components
+
+    await jira_client.call_tool("jira_create_issue", args)
+
+    kwargs = mock_jira_fetcher.create_issue.call_args.kwargs
+    assert kwargs["components"] == expected
+    assert kwargs["labels"] == ["x"]
+
+
+@pytest.mark.parametrize(
+    ("name", "param_value", "extra_value", "expected"),
+    [
+        ("description", None, "From fields", "From fields"),
+        ("assignee", None, "user@example.com", "user@example.com"),
+        ("summary", "Test issue", "Test issue", "Test issue"),
+        ("project_key", "TEST", "TEST", "TEST"),
+        ("issue_type", "Task", "Task", "Task"),
+    ],
+)
+@pytest.mark.anyio
+async def test_create_issue_named_param_in_additional_fields(
+    jira_client, mock_jira_fetcher, name, param_value, extra_value, expected
+):
+    """A named parameter repeated in additional_fields is passed once (#1796)."""
+    args = {"project_key": "TEST", "summary": "Test issue", "issue_type": "Task"}
+    if param_value is not None:
+        args[name] = param_value
+    args["additional_fields"] = json.dumps({name: extra_value})
+
+    await jira_client.call_tool("jira_create_issue", args)
+
+    assert mock_jira_fetcher.create_issue.call_args.kwargs[name] == expected
+
+
+@pytest.mark.anyio
+async def test_create_issue_conflicting_param_in_additional_fields(
+    jira_client, mock_jira_fetcher
+):
+    """A parameter and additional_fields that disagree are rejected (#1796)."""
+    with pytest.raises(ToolError) as excinfo:
+        await jira_client.call_tool(
+            "jira_create_issue",
+            {
+                "project_key": "TEST",
+                "summary": "Test issue",
+                "issue_type": "Task",
+                "description": "From parameter",
+                "additional_fields": '{"description": "From fields"}',
+            },
+        )
+    assert "'description' is set both as a parameter" in str(excinfo.value)
+    mock_jira_fetcher.create_issue.assert_not_called()
 
 
 @pytest.mark.anyio
@@ -1198,6 +2556,24 @@ async def test_get_user_profile_tool_success(jira_client, mock_jira_fetcher):
         user_info["avatar_url"]
         == "https://test.atlassian.net/avatar/test.profile@example.com"
     )
+
+
+@pytest.mark.anyio
+async def test_get_user_profile_tool_me_uses_myself_once(
+    jira_client, mock_jira_fetcher
+):
+    """The existing profile tool returns the current user in one lookup."""
+    response = await jira_client.call_tool(
+        "jira_get_user_profile",
+        {"user_identifier": "me", "expand": "groups"},
+    )
+
+    mock_jira_fetcher.get_current_user_profile.assert_called_once_with(expand="groups")
+    mock_jira_fetcher.get_user_profile_by_identifier.assert_not_called()
+    result_data = json.loads(response.content[0].text)
+    assert result_data["success"] is True
+    assert result_data["user"]["account_id"] == ("5b10ac8d82e05b22cc7d4ef5")
+    assert result_data["user"]["groups"]["size"] == 1
 
 
 @pytest.mark.anyio
@@ -2399,6 +3775,198 @@ async def test_update_issue_accepts_json_string_additional_fields(
 
 
 @pytest.mark.anyio
+async def test_update_issue_attachments_base64_decoded(jira_client, mock_jira_fetcher):
+    """Base64 attachments reach the fetcher as decoded bytes, no paths involved."""
+    response = await jira_client.call_tool(
+        "jira_update_issue",
+        {
+            "issue_key": "TEST-123",
+            "fields": "{}",
+            "attachments_base64": (
+                '[{"filename": "hello.txt", "content_base64": "SGVsbG8="}]'
+            ),
+        },
+    )
+
+    assert response.content[0].type == "text"
+    call_kwargs = mock_jira_fetcher.update_issue.call_args[1]
+    assert call_kwargs["attachments_base64"] == [
+        {"filename": "hello.txt", "content": b"Hello"}
+    ]
+    assert "attachments" not in call_kwargs
+
+
+@pytest.mark.anyio
+async def test_update_issue_attachments_base64_alone_is_not_a_field_update(
+    jira_client, mock_jira_fetcher
+):
+    """A base64-only call must not report 'fields_updated'."""
+    response = await jira_client.call_tool(
+        "jira_update_issue",
+        {
+            "issue_key": "TEST-123",
+            "fields": "{}",
+            "attachments_base64": (
+                '[{"filename": "hello.txt", "content_base64": "SGVsbG8="}]'
+            ),
+        },
+    )
+
+    content = json.loads(response.content[0].text)
+    assert "fields_updated" not in content["operations_performed"]
+
+
+@pytest.mark.anyio
+async def test_update_issue_attachments_base64_combines_with_paths(
+    jira_client, mock_jira_fetcher
+):
+    """Both attachment sources are additive and forwarded independently."""
+    await jira_client.call_tool(
+        "jira_update_issue",
+        {
+            "issue_key": "TEST-123",
+            "fields": "{}",
+            "attachments": "report.pdf",
+            "attachments_base64": (
+                '[{"filename": "hello.txt", "content_base64": "SGVsbG8="}]'
+            ),
+        },
+    )
+
+    call_kwargs = mock_jira_fetcher.update_issue.call_args[1]
+    assert call_kwargs["attachments"] == ["report.pdf"]
+    assert call_kwargs["attachments_base64"] == [
+        {"filename": "hello.txt", "content": b"Hello"}
+    ]
+
+
+@pytest.mark.anyio
+async def test_update_issue_attachments_base64_invalid_base64(jira_client):
+    """Undecodable base64 is rejected with the offending entry named."""
+    with pytest.raises(ToolError) as excinfo:
+        await jira_client.call_tool(
+            "jira_update_issue",
+            {
+                "issue_key": "TEST-123",
+                "fields": "{}",
+                "attachments_base64": (
+                    '[{"filename": "hello.txt", "content_base64": "not base64!"}]'
+                ),
+            },
+        )
+
+    message = str(excinfo.value)
+    assert "attachments_base64[0]" in message
+    assert "hello.txt" in message
+
+
+@pytest.mark.anyio
+async def test_update_issue_attachments_base64_rejects_empty_content(jira_client):
+    """Empty content must not become a 0-byte attachment."""
+    with pytest.raises(ToolError) as excinfo:
+        await jira_client.call_tool(
+            "jira_update_issue",
+            {
+                "issue_key": "TEST-123",
+                "fields": "{}",
+                "attachments_base64": (
+                    '[{"filename": "empty.txt", "content_base64": ""}]'
+                ),
+            },
+        )
+
+    assert "is empty" in str(excinfo.value)
+
+
+@pytest.mark.anyio
+async def test_update_issue_attachments_base64_enforces_size_limit(jira_client):
+    """Content over ATTACHMENT_MAX_BYTES is rejected before the request."""
+    oversized = base64.b64encode(b"x" * (ATTACHMENT_MAX_BYTES + 1)).decode()
+    with pytest.raises(ToolError) as excinfo:
+        await jira_client.call_tool(
+            "jira_update_issue",
+            {
+                "issue_key": "TEST-123",
+                "fields": "{}",
+                "attachments_base64": json.dumps(
+                    [{"filename": "big.bin", "content_base64": oversized}]
+                ),
+            },
+        )
+
+    assert "inline limit" in str(excinfo.value)
+
+
+@pytest.mark.anyio
+async def test_update_issue_attachments_base64_requires_filename(jira_client):
+    """An entry without a filename is rejected."""
+    with pytest.raises(ToolError) as excinfo:
+        await jira_client.call_tool(
+            "jira_update_issue",
+            {
+                "issue_key": "TEST-123",
+                "fields": "{}",
+                "attachments_base64": '[{"content_base64": "SGVsbG8="}]',
+            },
+        )
+
+    assert "requires a 'filename'" in str(excinfo.value)
+
+
+@pytest.mark.anyio
+async def test_update_issue_attachments_base64_invalid_json(jira_client):
+    """A non-JSON value is rejected by name."""
+    with pytest.raises(ToolError) as excinfo:
+        await jira_client.call_tool(
+            "jira_update_issue",
+            {
+                "issue_key": "TEST-123",
+                "fields": "{}",
+                "attachments_base64": "hello.txt",
+            },
+        )
+
+    assert "attachments_base64 is not valid JSON" in str(excinfo.value)
+
+
+@pytest.mark.anyio
+async def test_update_issue_clears_parent_with_json_null(
+    jira_client, mock_jira_fetcher
+):
+    """Regression for #1518: JSON null must reach the fetcher as None."""
+    response = await jira_client.call_tool(
+        "jira_update_issue",
+        {
+            "issue_key": "TEST-123",
+            "additional_fields": '{"parent": null}',
+        },
+    )
+
+    content = json.loads(response.content[0].text)
+    assert content["message"] == "Issue updated successfully"
+    call_kwargs = mock_jira_fetcher.update_issue.call_args[1]
+    assert call_kwargs["parent"] is None
+
+
+@pytest.mark.anyio
+async def test_update_issue_plain_text_fields_error_names_fields(jira_client):
+    """Regression: invalid plain-text fields must blame fields,
+    not additional_fields — both arguments share one parser whose
+    error previously hardcoded the additional_fields name."""
+    with pytest.raises(ToolError) as excinfo:
+        await jira_client.call_tool(
+            "jira_update_issue",
+            {
+                "issue_key": "TEST-123",
+                "fields": "plain markdown text, not JSON",
+            },
+        )
+    message = str(excinfo.value)
+    assert "fields is not valid JSON" in message
+    assert "additional_fields" not in message
+
+
+@pytest.mark.anyio
 async def test_update_issue_additional_fields_invalid_json(jira_client):
     """Test that invalid JSON additional_fields raises ToolError."""
     with pytest.raises(ToolError) as excinfo:
@@ -2428,19 +3996,43 @@ async def test_update_issue_additional_fields_non_dict_json(jira_client):
     assert "not a JSON object" in str(excinfo.value)
 
 
+@pytest.mark.parametrize(
+    "reserved_key", ["self", "fields", "return_fields", "issue_key"]
+)
 @pytest.mark.anyio
-async def test_update_issue_additional_fields_empty_string(jira_client):
-    """Test that empty string additional_fields raises ToolError."""
+async def test_update_issue_additional_fields_rejects_reserved_keys(
+    jira_client, reserved_key
+):
+    """Field names that are update_issue's own parameters get a clear error."""
     with pytest.raises(ToolError) as excinfo:
         await jira_client.call_tool(
             "jira_update_issue",
             {
                 "issue_key": "TEST-123",
-                "fields": '{"summary": "Updated"}',
-                "additional_fields": "",
+                "additional_fields": json.dumps({reserved_key: "anything"}),
             },
         )
-    assert "not valid JSON" in str(excinfo.value)
+    assert reserved_key in str(excinfo.value)
+    assert "got multiple values" not in str(excinfo.value)
+
+
+@pytest.mark.parametrize("additional_fields", ["", " \t\n"])
+@pytest.mark.anyio
+async def test_update_issue_additional_fields_blank_string(
+    jira_client, mock_jira_fetcher, additional_fields
+):
+    """Test that blank additional_fields is treated as unset."""
+    response = await jira_client.call_tool(
+        "jira_update_issue",
+        {
+            "issue_key": "TEST-123",
+            "fields": '{"summary": "Updated"}',
+            "additional_fields": additional_fields,
+        },
+    )
+    content = json.loads(response.content[0].text)
+    assert content["message"] == "Issue updated successfully"
+    assert "labels" not in mock_jira_fetcher.update_issue.call_args[1]
 
 
 @pytest.mark.anyio
@@ -2549,6 +4141,139 @@ async def test_update_issue_transition_only_resolves_name(
     assert result["operations_performed"] == ["transitioned_to:done"]
     assert result["operations_failed"] == []
     mock_jira_fetcher.get_issue.assert_called_once_with("TEST-123", fields="*all")
+
+
+@pytest.mark.anyio
+async def test_transition_issue_resolves_name_to_id(jira_client, mock_jira_fetcher):
+    """jira_transition_issue resolves a transition name to its ID before calling."""
+    mock_jira_fetcher.get_available_transitions.return_value = [
+        {"id": "31", "name": "Done"}
+    ]
+    mock_jira_fetcher.transition_issue.return_value.to_simplified_dict.return_value = {
+        "key": "TEST-123"
+    }
+
+    await jira_client.call_tool(
+        "jira_transition_issue",
+        {"issue_key": "TEST-123", "transition_id": "done"},
+    )
+
+    mock_jira_fetcher.transition_issue.assert_called_once_with(
+        issue_key="TEST-123",
+        transition_id="31",
+        fields={},
+        comment=None,
+        update_data=None,
+    )
+
+
+@pytest.mark.anyio
+async def test_transition_issue_comment_schema_warns_about_cloud_screen():
+    """The MCP schema documents Jira Cloud's transition-screen dependency."""
+    import mcp_atlassian.servers.jira as jira_server
+
+    tools = {tool.name: tool for tool in await jira_server.jira_mcp.list_tools()}
+
+    description = tools["transition_issue"].parameters["properties"]["comment"][
+        "description"
+    ]
+
+    assert "workflow transition's screen must include a Comment field" in description
+    assert "jira_add_comment" in description
+
+
+@pytest.mark.parametrize(
+    "tool_name", ["get_issue", "search", "get_board_issues", "get_sprint_issues"]
+)
+@pytest.mark.anyio
+async def test_read_tool_fields_default_is_hash_seed_independent(tool_name):
+    """Regression test for #1662.
+
+    DEFAULT_READ_JIRA_FIELDS is a set; joining it without sorting first makes
+    the "fields" default of get_issue/search/get_board_issues/
+    get_sprint_issues depend on the interpreter's (randomised) hash seed. Two
+    worker processes of the same version then advertise two different tool
+    schemas for the same tool. MCP clients that fingerprint the tool catalog
+    (observed with GitHub Copilot CLI against a live deployment) treat that as
+    the catalog changing mid-session and abort the call, even though nothing
+    about the tool actually changed.
+
+    This spawns fresh interpreters with different PYTHONHASHSEED values -
+    exactly what differs between two worker processes of a real deployment -
+    and asserts they all print the same "fields" default. Without
+    `sorted(...)` around the join, this test fails intermittently depending on
+    which seeds happen to collide.
+    """
+    import subprocess
+    import sys
+
+    script = (
+        "import asyncio\n"
+        "import mcp_atlassian.servers.jira as s\n"
+        "async def main():\n"
+        "    t = {x.name: x for x in await s.jira_mcp.list_tools()}\n"
+        f"    print(t[{tool_name!r}].parameters['properties']['fields']['default'])\n"
+        "asyncio.run(main())\n"
+    )
+
+    seen_defaults = set()
+    for seed in ("0", "1", "2", "3"):
+        completed = subprocess.run(
+            [sys.executable, "-c", script],
+            env={**os.environ, "PYTHONHASHSEED": seed},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        seen_defaults.add(completed.stdout.strip())
+
+    assert len(seen_defaults) == 1, (
+        f"'{tool_name}' fields default differs by PYTHONHASHSEED: {seen_defaults}"
+    )
+
+
+@pytest.mark.anyio
+async def test_transition_issue_still_accepts_numeric_id(
+    jira_client, mock_jira_fetcher
+):
+    """jira_transition_issue still accepts a raw numeric transition ID."""
+    mock_jira_fetcher.get_available_transitions.return_value = [
+        {"id": "31", "name": "Done"}
+    ]
+    mock_jira_fetcher.transition_issue.return_value.to_simplified_dict.return_value = {
+        "key": "TEST-123"
+    }
+
+    await jira_client.call_tool(
+        "jira_transition_issue",
+        {"issue_key": "TEST-123", "transition_id": "31"},
+    )
+
+    mock_jira_fetcher.transition_issue.assert_called_once_with(
+        issue_key="TEST-123",
+        transition_id="31",
+        fields={},
+        comment=None,
+        update_data=None,
+    )
+
+
+@pytest.mark.anyio
+async def test_transition_issue_unknown_name_raises_with_options(
+    jira_client, mock_jira_fetcher
+):
+    """An unmatched transition name/ID raises a clear error listing options."""
+    mock_jira_fetcher.get_available_transitions.return_value = [
+        {"id": "31", "name": "Done"}
+    ]
+
+    with pytest.raises(ToolError, match=r"Done \(31\)"):
+        await jira_client.call_tool(
+            "jira_transition_issue",
+            {"issue_key": "TEST-123", "transition_id": "Bogus"},
+        )
+
+    mock_jira_fetcher.transition_issue.assert_not_called()
 
 
 @pytest.mark.anyio
@@ -2796,6 +4521,65 @@ async def test_update_issue_reports_failure_when_all_operations_fail(
 
 
 @pytest.mark.anyio
+async def test_update_issue_reports_failed_attachments(jira_client, mock_jira_fetcher):
+    """Attachment-only failures must not be reported as a successful update."""
+    issue = MagicMock()
+    issue.custom_fields = {
+        "attachment_results": {
+            "success": False,
+            "issue_key": "TEST-123",
+            "total": 1,
+            "uploaded": [],
+            "failed": [{"filename": "missing.xlsx", "error": "File not found"}],
+        }
+    }
+    mock_jira_fetcher.update_issue.side_effect = None
+    mock_jira_fetcher.update_issue.return_value = issue
+
+    response = await jira_client.call_tool(
+        "jira_update_issue",
+        {"issue_key": "TEST-123", "attachments": '["missing.xlsx"]'},
+    )
+
+    result = json.loads(response.content[0].text)
+    assert result["message"] == "Issue update failed"
+    assert result["operations_performed"] == []
+    assert result["operations_failed"] == ["attachment: missing.xlsx: File not found"]
+
+
+@pytest.mark.anyio
+async def test_update_issue_reports_partial_attachment_failure(
+    jira_client, mock_jira_fetcher
+):
+    """A mixed attachment result reports both its success and failure."""
+    issue = MagicMock()
+    issue.custom_fields = {
+        "attachment_results": {
+            "success": True,
+            "issue_key": "TEST-123",
+            "total": 2,
+            "uploaded": [{"filename": "report.xlsx", "id": "1", "size": 10}],
+            "failed": [{"filename": "missing.xlsx", "error": "File not found"}],
+        }
+    }
+    mock_jira_fetcher.update_issue.side_effect = None
+    mock_jira_fetcher.update_issue.return_value = issue
+
+    response = await jira_client.call_tool(
+        "jira_update_issue",
+        {
+            "issue_key": "TEST-123",
+            "attachments": '["report.xlsx", "missing.xlsx"]',
+        },
+    )
+
+    result = json.loads(response.content[0].text)
+    assert result["message"] == "Issue update completed with errors"
+    assert result["operations_performed"] == ["attachments_uploaded"]
+    assert result["operations_failed"] == ["attachment: missing.xlsx: File not found"]
+
+
+@pytest.mark.anyio
 async def test_update_issue_reports_when_no_operations_are_requested(
     jira_client, mock_jira_fetcher
 ):
@@ -2858,13 +4642,13 @@ async def test_update_issue_default_return_fields(jira_client, mock_jira_fetcher
     assert call_kwargs["return_fields"] == "*all"
 
 
-# --- Tests for download_attachments 50 MB size limit ---
+# --- jira_download_attachments tests ---
 
 
 @pytest.mark.anyio
 async def test_download_attachments_skips_oversized_at_server_layer(
-    jira_client, mock_jira_fetcher
-):
+    jira_client: Client, mock_jira_fetcher: MagicMock
+) -> None:
     """Server-layer fallback: attachment data bytes > 50MB are caught."""
     oversized_data = b"x" * (50 * 1024 * 1024 + 1)
 
@@ -2874,8 +4658,8 @@ async def test_download_attachments_skips_oversized_at_server_layer(
         "total": 1,
         "attachments": [
             {
-                "filename": "huge.bin",
-                "content_type": "application/octet-stream",
+                "filename": "huge.md",
+                "content_type": "text/markdown",
                 "size": len(oversized_data),
                 "data": oversized_data,
             }
@@ -2885,22 +4669,25 @@ async def test_download_attachments_skips_oversized_at_server_layer(
 
     response = await jira_client.call_tool(
         "jira_download_attachments",
-        {"issue_key": "TEST-123"},
+        {"issue_key": "TEST-123", "decode_text": True},
     )
 
-    # The summary text should be first
-    summary = json.loads(response.content[0].text)
+    # The oversized attachment is reported in the summary, with no payload.
+    (summary_content,) = response.content
+    assert isinstance(summary_content, TextContent)
+    summary = json.loads(summary_content.text)
     assert summary["success"] is True
-    # The oversized attachment should be in the failed list, not embedded
+    assert summary["downloaded"] == 0
     assert len(summary["failed"]) == 1
     assert "50 MB" in summary["failed"][0]["error"]
-    # No EmbeddedResource should be returned for the oversized attachment
-    assert len(response.content) == 1  # Only the text summary, no resource
 
 
 @pytest.mark.anyio
-async def test_download_attachments_allows_normal_size(jira_client, mock_jira_fetcher):
-    """Normal-size attachments pass through fine at server layer."""
+@pytest.mark.parametrize("options", [{}, {"decode_text": False}])
+async def test_download_attachments_defaults_to_base64(
+    jira_client: Client, mock_jira_fetcher: MagicMock, options: dict[str, bool]
+) -> None:
+    """Text attachments keep their original response unless decoding is requested."""
     normal_data = b"normal content"
 
     mock_jira_fetcher.get_issue_attachment_contents.return_value = {
@@ -2920,15 +4707,134 @@ async def test_download_attachments_allows_normal_size(jira_client, mock_jira_fe
 
     response = await jira_client.call_tool(
         "jira_download_attachments",
-        {"issue_key": "TEST-123"},
+        {"issue_key": "TEST-123", **options},
     )
 
-    summary = json.loads(response.content[0].text)
+    summary_content, payload = response.content
+    assert isinstance(summary_content, TextContent)
+    summary = json.loads(summary_content.text)
     assert summary["success"] is True
     assert summary["downloaded"] == 1
     assert len(summary["failed"]) == 0
-    # Should have text summary + 1 non-image attachment payload (TextContent)
-    assert len(response.content) == 2
+    assert isinstance(payload, TextContent)
+    assert json.loads(payload.text) == {
+        "success": True,
+        "issue_key": "TEST-123",
+        "filename": "small.txt",
+        "mime_type": "text/plain",
+        "encoding": "base64",
+        "content": base64.b64encode(normal_data).decode("ascii"),
+    }
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("filename", "mime_type"),
+    [
+        ("decision.md", 'Text/Markdown; charset="utf-8"'),
+        ("report.MD", "application/octet-stream"),
+        ("export.csv", None),
+        ("export", "application/json"),
+        ("export", "application/vnd.example+xml"),
+        ("config", "application/yaml"),
+        ("config", "application/vnd.example+yaml"),
+        ("empty.txt", "text/plain; charset=us-ascii"),
+    ],
+)
+async def test_download_attachments_decodes_text(
+    jira_client: Client,
+    mock_jira_fetcher: MagicMock,
+    filename: str,
+    mime_type: str | None,
+) -> None:
+    """Opt-in returns the filename and exact decoded UTF-8 body."""
+    body = "" if filename == "empty.txt" else "# Entscheidung\r\n\r\nGröße: 42 €\r\n"
+    data = body.encode("utf-8")
+    mock_jira_fetcher.get_issue_attachment_contents.return_value = {
+        "success": True,
+        "issue_key": "TEST-123",
+        "total": 1,
+        "attachments": [
+            {"filename": filename, "content_type": mime_type, "data": data},
+        ],
+        "failed": [],
+    }
+
+    response = await jira_client.call_tool(
+        "jira_download_attachments",
+        {"issue_key": "TEST-123", "decode_text": True},
+    )
+
+    summary, payload = response.content
+    assert isinstance(summary, TextContent)
+    assert json.loads(summary.text)["downloaded"] == 1
+    assert isinstance(payload, TextContent)
+    assert payload.text == f"Attachment: {filename}\n\n{body}"
+
+
+@pytest.mark.anyio
+async def test_download_attachments_decode_text_mixed_batch(
+    jira_client: Client, mock_jira_fetcher: MagicMock
+) -> None:
+    """Text, images and Base64 fallback keep their input order and names."""
+    files = [
+        ("first.md", "text/markdown", b"# First\n"),
+        ("screenshot.png", "application/octet-stream", b"\x89PNG\r\n\x1a\n"),
+        ("archive.zip", "application/zip", b"PK\x03\x04fake zip bytes"),
+        ("cafe.md", "text/markdown", b"Caf\xe9"),
+        ("latin1.txt", "text/plain; charset=iso-8859-1", b"\xc2\xa3"),
+        ("bad-charset.txt", 'text/plain; charset="\x00"', b"Plain ASCII"),
+        ("misleading.md", "application/pdf", b"%PDF-1.7"),
+        ("binary.md", "application/octet-stream", b"text\x00binary"),
+        ("last.txt", "text/plain", b"Last\n"),
+    ]
+    mock_jira_fetcher.get_issue_attachment_contents.return_value = {
+        "success": True,
+        "issue_key": "TEST-123",
+        "total": len(files),
+        "attachments": [
+            {"filename": filename, "content_type": mime_type, "data": data}
+            for filename, mime_type, data in files
+        ],
+        "failed": [],
+    }
+
+    response = await jira_client.call_tool(
+        "jira_download_attachments",
+        {"issue_key": "TEST-123", "decode_text": True},
+    )
+
+    summary, first, image, *fallbacks, last = response.content
+    assert isinstance(summary, TextContent)
+    assert json.loads(summary.text) == {
+        "success": True,
+        "issue_key": "TEST-123",
+        "total": len(files),
+        "downloaded": len(files),
+        "failed": [],
+    }
+    assert isinstance(first, TextContent)
+    assert first.text == "Attachment: first.md\n\n# First\n"
+    assert isinstance(last, TextContent)
+    assert last.text == "Attachment: last.txt\n\nLast\n"
+    assert isinstance(image, EmbeddedResource)
+    assert isinstance(image.resource, BlobResourceContents)
+    assert str(image.resource.uri) == "attachment:///TEST-123/screenshot.png"
+    assert image.resource.mimeType == "image/png"
+    assert base64.b64decode(image.resource.blob) == files[1][2]
+
+    for payload, (filename, mime_type, data) in zip(
+        fallbacks, files[2:-1], strict=True
+    ):
+        assert isinstance(payload, TextContent)
+        assert json.loads(payload.text) == {
+            "success": True,
+            "issue_key": "TEST-123",
+            "filename": filename,
+            "mime_type": mime_type,
+            "encoding": "base64",
+            "content": base64.b64encode(data).decode("ascii"),
+        }
 
 
 @pytest.mark.anyio
@@ -3172,7 +5078,7 @@ async def test_add_comment(jira_client, mock_jira_fetcher):
 async def test_add_comment_ignores_empty_optional_fields(
     jira_client, mock_jira_fetcher
 ):
-    """Test add_comment treats a client's default empty fields as omitted."""
+    """Empty visibility is omitted; explicit public=false is preserved (#1726)."""
     mock_jira_fetcher._is_internal_only_project.return_value = False
 
     response = await jira_client.call_tool(
@@ -3186,7 +5092,7 @@ async def test_add_comment_ignores_empty_optional_fields(
     )
 
     mock_jira_fetcher.add_comment.assert_called_once_with(
-        "TEST-123", "Test comment body", None, public=None
+        "TEST-123", "Test comment body", None, public=False
     )
 
     result = json.loads(response.content[0].text)
@@ -3218,8 +5124,9 @@ async def test_add_comment_restricted_visibility_with_client_default_false(
     """A client's default public=false must not break a restricted comment.
 
     Some MCP clients auto-fill omitted optional fields, sending public=false
-    alongside a real visibility. Forwarding that false would trip the
-    public/visibility conflict and break a restricted comment that used to work.
+    alongside a real visibility. That pairing cannot be intentional (public and
+    visibility are mutually exclusive), so the false is dropped while an
+    explicit false without visibility is preserved (#1726).
     """
     mock_jira_fetcher._is_internal_only_project.return_value = False
 
@@ -3242,6 +5149,28 @@ async def test_add_comment_restricted_visibility_with_client_default_false(
 
     result = json.loads(response.content[0].text)
     assert result["id"] == "10001"
+
+
+@pytest.mark.anyio
+async def test_add_comment_empty_visibility_keeps_explicit_false(
+    jira_client, mock_jira_fetcher
+):
+    """An empty visibility object restricts nothing, so it is no reason to
+    drop public=false: dropping it posted an intended-internal note as an
+    ordinary customer-visible comment."""
+    mock_jira_fetcher._is_internal_only_project.return_value = False
+
+    await jira_client.call_tool(
+        "jira_add_comment",
+        {
+            "issue_key": "TEST-123",
+            "body": "Test comment body",
+            "visibility": "{}",
+            "public": False,
+        },
+    )
+
+    assert mock_jira_fetcher.add_comment.call_args.kwargs["public"] is False
 
 
 @pytest.mark.anyio
@@ -3268,24 +5197,25 @@ async def test_add_comment_forwards_false_for_internal_only_project(
 
 
 @pytest.mark.anyio
-async def test_add_comment_drops_client_default_false_on_ordinary_project(
+async def test_add_comment_preserves_explicit_false_on_ordinary_project(
     jira_client, mock_jira_fetcher
 ):
-    """On an unlisted project, a bare false stays "omitted".
+    """Explicit public=false must reach the client even off the internal-only list.
 
-    Some MCP clients auto-fill an omitted optional boolean as false. Forwarding
-    that would route ordinary Jira comments through the ServiceDesk API, which
-    answers 403 for non-JSM issues. public=true still routes, as before.
+    Dropping False to None here made JSM internal comments customer-visible
+    (#1726). public=true and an omitted public keep their prior routing.
     """
     mock_jira_fetcher._is_internal_only_project.return_value = False
     base_args = {"issue_key": "TEST-123", "body": "Test comment body"}
 
     await jira_client.call_tool("jira_add_comment", {**base_args, "public": False})
     await jira_client.call_tool("jira_add_comment", {**base_args, "public": True})
+    await jira_client.call_tool("jira_add_comment", base_args)
 
     assert mock_jira_fetcher.add_comment.call_args_list == [
-        call("TEST-123", "Test comment body", None, public=None),
+        call("TEST-123", "Test comment body", None, public=False),
         call("TEST-123", "Test comment body", None, public=True),
+        call("TEST-123", "Test comment body", None, public=None),
     ]
 
 
@@ -3803,6 +5733,44 @@ async def test_get_issue_include_transitions_fetches_transitions(
 
 
 @pytest.mark.anyio
+async def test_get_transitions_tool_lightweight_default(jira_client, mock_jira_fetcher):
+    """jira_get_transitions calls get_available_transitions without expand."""
+    mock_jira_fetcher.get_available_transitions.return_value = [
+        {"id": "11", "name": "Done", "to_status": "Done"}
+    ]
+
+    response = await jira_client.call_tool(
+        "jira_get_transitions",
+        {"issue_key": "TEST-123"},
+    )
+    content = json.loads(response.content[0].text)
+    assert content == [{"id": "11", "name": "Done", "to_status": "Done"}]
+    mock_jira_fetcher.get_available_transitions.assert_called_once_with(
+        "TEST-123", expand_fields=False
+    )
+
+
+@pytest.mark.anyio
+async def test_get_transitions_tool_with_expand_fields(jira_client, mock_jira_fetcher):
+    """jira_get_transitions with expand_fields=true requests metadata."""
+    mock_jira_fetcher.get_available_transitions.return_value = [
+        {"id": "11", "name": "Done", "to_status": "Done", "has_screen": True}
+    ]
+
+    response = await jira_client.call_tool(
+        "jira_get_transitions",
+        {"issue_key": "TEST-123", "expand_fields": True},
+    )
+    content = json.loads(response.content[0].text)
+    assert content == [
+        {"id": "11", "name": "Done", "to_status": "Done", "has_screen": True}
+    ]
+    mock_jira_fetcher.get_available_transitions.assert_called_once_with(
+        "TEST-123", expand_fields=True
+    )
+
+
+@pytest.mark.anyio
 async def test_get_issue_include_changelog_adds_expand(jira_client, mock_jira_fetcher):
     """get_issue with include=changelog adds to expand."""
     response = await jira_client.call_tool(
@@ -3851,6 +5819,88 @@ async def test_get_issue_include_worklogs(jira_client, mock_jira_fetcher):
         {"id": "10001", "time_spent": "1h", "time_spent_seconds": 3600}
     ]
     mock_jira_fetcher.get_worklogs.assert_called_once_with("TEST-123")
+
+
+@pytest.mark.anyio
+async def test_get_issue_include_epic_summary_on_epic(jira_client, mock_jira_fetcher):
+    """include=epic_summary aggregates children when the issue is an Epic."""
+    mock_jira_fetcher._is_epic_issue_type.return_value = True
+    mock_jira_fetcher.get_epic_summary.return_value = {
+        "total_children": 3,
+        "by_status": {"Done": 2, "Open": 1},
+        "by_assignee": {"acc-1": 2, "unassigned": 1},
+        "assignee_names": {"acc-1": "Alice"},
+        "by_type": {"Story": 3},
+        "completion_percentage": 66.7,
+        "partial": False,
+        "truncated": False,
+    }
+
+    response = await jira_client.call_tool(
+        "jira_get_issue",
+        {"issue_key": "TEST-123", "include": "epic_summary"},
+    )
+    content = json.loads(response.content[0].text)
+    assert content["epic_summary"]["applicable"] is True
+    assert content["epic_summary"]["completion_percentage"] == 66.7
+    assert content["epic_summary"]["by_assignee"] == {"acc-1": 2, "unassigned": 1}
+    # Aggregate-only by default: no child list unless opted in.
+    assert "children" not in content["epic_summary"]
+    mock_jira_fetcher.get_epic_summary.assert_called_once_with(
+        epic_key="TEST-123", max_children=100, include_children=False
+    )
+
+
+@pytest.mark.anyio
+async def test_get_issue_include_epic_summary_children_opt_in(
+    jira_client, mock_jira_fetcher
+):
+    """epic_summary_children opts into the compact child list."""
+    mock_jira_fetcher._is_epic_issue_type.return_value = True
+    mock_jira_fetcher.get_epic_summary.return_value = {
+        "total_children": 1,
+        "by_status": {"Done": 1},
+        "by_assignee": {"acc-1": 1},
+        "assignee_names": {"acc-1": "Alice"},
+        "by_type": {"Story": 1},
+        "completion_percentage": 100.0,
+        "partial": False,
+        "truncated": False,
+        "children": [{"key": "TEST-1", "status": "Done", "assignee": "Alice"}],
+    }
+
+    response = await jira_client.call_tool(
+        "jira_get_issue",
+        {
+            "issue_key": "TEST-123",
+            "include": "epic_summary",
+            "epic_summary_children": True,
+            "max_epic_children": 25,
+        },
+    )
+    content = json.loads(response.content[0].text)
+    assert content["epic_summary"]["children"] == [
+        {"key": "TEST-1", "status": "Done", "assignee": "Alice"}
+    ]
+    mock_jira_fetcher.get_epic_summary.assert_called_once_with(
+        epic_key="TEST-123", max_children=25, include_children=True
+    )
+
+
+@pytest.mark.anyio
+async def test_get_issue_include_epic_summary_non_epic_makes_zero_calls(
+    jira_client, mock_jira_fetcher
+):
+    """A non-Epic reports applicable=false and fetches no children."""
+    mock_jira_fetcher._is_epic_issue_type.return_value = False
+
+    response = await jira_client.call_tool(
+        "jira_get_issue",
+        {"issue_key": "TEST-123", "include": "epic_summary"},
+    )
+    content = json.loads(response.content[0].text)
+    assert content["epic_summary"] == {"applicable": False, "reason": "not_epic"}
+    mock_jira_fetcher.get_epic_summary.assert_not_called()
 
 
 @pytest.mark.anyio
@@ -3903,6 +5953,10 @@ async def test_get_issue_include_all(jira_client, mock_jira_fetcher):
     assert content["worklogs"] == [{"id": "10001"}]
     assert content["comments"] == []
     assert content["changelogs"] == []
+    # The fixture issue is not an Epic, so epic_summary is not-applicable
+    # and no children are fetched.
+    assert content["epic_summary"] == {"applicable": False, "reason": "not_epic"}
+    mock_jira_fetcher.get_epic_summary.assert_not_called()
 
     call_args = mock_jira_fetcher.get_issue.call_args
     assert call_args.kwargs["fields"] == ["summary", "status", "comment"]
@@ -4724,3 +6778,376 @@ async def test_jira_analysis_tools_return_structured_errors(
 
     assert content["success"] is False
     assert content["error"] == "service unavailable"
+
+
+@pytest.mark.anyio
+async def test_diff_workflow_summary_is_bounded_and_structured(
+    jira_client, mock_jira_fetcher
+):
+    """WI-07: summary detail omits an oversized operation list."""
+    current = canonical_workflow_graph()
+    candidate = canonical_workflow_graph()
+    candidate["description"] = "Changed"
+    mock_jira_fetcher.get_workflow_snapshot.return_value = {
+        "workflow": current,
+        "statuses": [],
+    }
+
+    response = await jira_client.call_tool(
+        "jira_diff_workflow",
+        {
+            "workflow_id": "workflow-1",
+            "candidate_workflow": json.dumps(candidate),
+            "response_detail": "summary",
+        },
+    )
+
+    content = json.loads(response.content[0].text)
+    assert content["change_counts"]["replace"] == 1
+    assert content["substantive_divergence_count"] == 1
+    assert "cosmetic_divergence_count" in content
+    assert len(response.content[0].text) < 2048
+
+
+@pytest.mark.anyio
+async def test_apply_verification_ignores_server_order_and_rule_ids(
+    jira_client, mock_jira_fetcher
+):
+    """WI-05: cosmetic reread differences must not make verification false."""
+    before = canonical_workflow_graph()
+    candidate = canonical_workflow_graph()
+    candidate["description"] = "Candidate"
+    reread = canonical_workflow_graph()
+    reread["description"] = "Candidate"
+    reread["statuses"] = list(reversed(reread["statuses"]))
+    reread["transitions"] = list(reversed(reread["transitions"]))
+    start_transition = next(
+        transition for transition in reread["transitions"] if transition["id"] == "10"
+    )
+    start_transition["validators"][0]["id"] = "regenerated-validator"
+    start_transition["actions"][0]["id"] = "regenerated-action"
+    payload = {"statuses": [], "workflows": [candidate]}
+    mock_jira_fetcher.get_workflow_snapshot.side_effect = [
+        {"workflow": before, "statuses": []},
+        {"workflow": reread, "statuses": []},
+    ]
+    mock_jira_fetcher.get_workflow_capabilities.return_value = {
+        "systemRules": [
+            {"ruleKey": "system:previous-status-validator"},
+            {"ruleKey": "system:update-field"},
+            {"ruleKey": "system:development-triggers"},
+        ]
+    }
+    mock_jira_fetcher.validate_workflow_update.return_value = {
+        "valid": True,
+        "errors": [],
+    }
+    mock_jira_fetcher.apply_workflow_update.return_value = {"updated": True}
+
+    response = await jira_client.call_tool(
+        "jira_apply_workflow_update",
+        {
+            "workflow_id": "workflow-1",
+            "update_payload": json.dumps(payload),
+            "response_detail": "summary",
+        },
+    )
+
+    content = json.loads(response.content[0].text)
+    assert content["verification"]["verified"] is True
+    assert content["verification"]["substantive_divergence"] == []
+    assert content["verification"]["cosmetic_divergence"]
+
+
+@pytest.mark.anyio
+async def test_apply_fails_closed_on_editor_owned_rule_configuration(
+    jira_client, mock_jira_fetcher
+):
+    """WI-10: JMWE-style editor-owned rule configuration is not guessed."""
+    before = canonical_workflow_graph()
+    candidate = canonical_workflow_graph()
+    candidate["description"] = "Candidate"
+    candidate["transitions"][0]["validators"].append(
+        {
+            "ruleKey": "connect:jmwe-rule",
+            "parameters": {"config": "changed"},
+        }
+    )
+    payload = {"statuses": [], "workflows": [candidate]}
+    mock_jira_fetcher.get_workflow_snapshot.return_value = {
+        "workflow": before,
+        "statuses": [],
+    }
+    mock_jira_fetcher.get_workflow_capabilities.return_value = {
+        "systemRules": [
+            {"ruleKey": "system:previous-status-validator"},
+            {"ruleKey": "system:update-field"},
+            {"ruleKey": "system:development-triggers"},
+        ],
+        "connectRules": [{"ruleKey": "connect:jmwe-rule", "createUrl": "/jmwe/create"}],
+    }
+
+    response = await jira_client.call_tool(
+        "jira_apply_workflow_update",
+        {"workflow_id": "workflow-1", "update_payload": json.dumps(payload)},
+    )
+
+    content = json.loads(response.content[0].text)
+    assert content["write_performed"] is False
+    assert content["error"]["type"] == "unsupported_workflow_rule_configuration"
+    mock_jira_fetcher.validate_workflow_update.assert_not_called()
+    mock_jira_fetcher.apply_workflow_update.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_snapshot_and_history_tools_are_read_only_to_jira(
+    jira_client, mock_jira_fetcher, tmp_path, monkeypatch
+):
+    """WI-11: local snapshot and official history reads are exposed safely."""
+    monkeypatch.setenv("MCP_ATLASSIAN_FILES_DIR", str(tmp_path))
+    snapshot = {"workflow": canonical_workflow_graph(), "statuses": []}
+    mock_jira_fetcher.get_workflow_snapshot.return_value = snapshot
+    mock_jira_fetcher.list_workflow_versions.return_value = {
+        "values": [{"versionNumber": 17}]
+    }
+    output_path = tmp_path / "workflow.json"
+
+    snapshot_response = await jira_client.call_tool(
+        "jira_snapshot_workflow",
+        {"workflow_id": "workflow-1", "path": str(output_path)},
+    )
+    versions_response = await jira_client.call_tool(
+        "jira_list_workflow_versions", {"workflow_id": "workflow-1"}
+    )
+
+    assert output_path.exists()
+    saved = json.loads(output_path.read_text())
+    assert saved["workflow"]["id"] == "workflow-1"
+    assert json.loads(snapshot_response.content[0].text)["path"] == str(output_path)
+    assert (
+        json.loads(versions_response.content[0].text)["values"][0]["versionNumber"]
+        == 17
+    )
+    mock_jira_fetcher.apply_workflow_update.assert_not_called()
+
+
+@pytest.mark.anyio
+@pytest.mark.security_regression
+async def test_snapshot_workflow_refuses_paths_outside_the_files_dir(
+    jira_client, mock_jira_fetcher, tmp_path, monkeypatch
+):
+    """A snapshot path cannot escape MCP_ATLASSIAN_FILES_DIR."""
+    root = tmp_path / "files"
+    root.mkdir()
+    outside = tmp_path / "outside.json"
+    monkeypatch.setenv("MCP_ATLASSIAN_FILES_DIR", str(root))
+    mock_jira_fetcher.get_workflow_snapshot.return_value = {
+        "workflow": canonical_workflow_graph(),
+        "statuses": [],
+    }
+
+    for target in (outside, root / ".." / "outside.json"):
+        with pytest.raises(ToolError, match="outside|traversal"):
+            await jira_client.call_tool(
+                "jira_snapshot_workflow",
+                {"workflow_id": "workflow-1", "path": str(target)},
+            )
+    assert not outside.exists()
+
+
+def test_diff_response_detail_caps_operations() -> None:
+    """The bounded diff response includes an explicit truncation marker."""
+    from src.mcp_atlassian.servers.jira import _shape_workflow_result
+
+    result = _shape_workflow_result(
+        {
+            "diff": [
+                {"operation": "replace", "path": f"/{index}"} for index in range(101)
+            ],
+            "substantive_divergence": [
+                {"operation": "replace", "path": f"/{index}"} for index in range(101)
+            ],
+            "cosmetic_divergence": [],
+        },
+        "diff",
+    )
+
+    assert len(result["diff"]) == 100
+    assert result["diff_truncation"] == {
+        "truncated": True,
+        "max_items": 100,
+        "substantive_total": 101,
+        "cosmetic_total": 0,
+    }
+
+
+@pytest.mark.anyio
+@pytest.mark.security_regression
+async def test_get_issue_images_stop_at_the_per_call_byte_limit(
+    jira_client, mock_jira_fetcher, monkeypatch
+):
+    """Images past the per-call byte limit are reported, not downloaded."""
+    import sys
+
+    from src.mcp_atlassian.models.jira import JiraAttachment
+    from src.mcp_atlassian.servers import jira as jira_server
+
+    media = sys.modules[jira_server.fetch_and_encode_attachment.__module__]
+    monkeypatch.setattr(media, "ATTACHMENT_CALL_MAX_BYTES", 1000, raising=False)
+    mock_jira_fetcher.get_issue_attachments.return_value = [
+        JiraAttachment(
+            id=str(i),
+            filename=f"p{i}.png",
+            size=400,
+            content_type="image/png",
+            url=f"https://jira.example.com/att/{i}",
+        )
+        for i in range(3)
+    ]
+    mock_jira_fetcher.fetch_attachment_content.return_value = b"x" * 400
+
+    response = await jira_client.call_tool(
+        "jira_get_issue_images", {"issue_key": "TEST-123"}
+    )
+
+    summary = json.loads(response.content[0].text)
+    assert summary["downloaded"] == 2
+    assert [f["filename"] for f in summary["failed"]] == ["p2.png"]
+    assert "for one call" in summary["failed"][0]["error"]
+    assert len(response.content) == 3
+    assert mock_jira_fetcher.fetch_attachment_content.call_count == 2
+
+
+# Tool schemas must describe the markup format that is actually stored (#1594).
+# The env var is read at import time, so each case reloads the server module
+# under a patched environment rather than mutating a live one.
+
+_MARKUP_SCHEMA_FIELDS = [
+    ("create_issue", "description"),
+    ("batch_create_issues", "issues"),
+    ("update_issue", "fields"),
+    ("update_issue", "comment"),
+    ("add_comment", "body"),
+    ("edit_comment", "body"),
+    ("add_worklog", "comment"),
+    ("transition_issue", "comment"),
+]
+
+
+async def _markup_descriptions(monkeypatch, value: str) -> dict[str, str]:
+    """Reload the Jira server with the flag set and return the described fields."""
+    import importlib
+
+    import mcp_atlassian.servers.jira as jira_server
+
+    monkeypatch.setenv("DISABLE_JIRA_MARKUP_TRANSLATION", value)
+    importlib.reload(jira_server)
+    try:
+        tools = {t.name: t for t in await jira_server.jira_mcp.list_tools()}
+        return {
+            f"{name}.{param}": tools[name].parameters["properties"][param][
+                "description"
+            ]
+            for name, param in _MARKUP_SCHEMA_FIELDS
+        }
+    finally:
+        monkeypatch.delenv("DISABLE_JIRA_MARKUP_TRANSLATION", raising=False)
+        importlib.reload(jira_server)
+
+
+@pytest.mark.anyio
+async def test_markup_schemas_say_markdown_by_default(monkeypatch):
+    """With translation on, every write field is still described as Markdown."""
+    described = await _markup_descriptions(monkeypatch, "false")
+
+    for field, description in described.items():
+        assert "Markdown" in description, f"{field} lost its Markdown wording"
+        assert "wiki markup" not in description, (
+            f"{field} advertises wiki markup while translation is enabled"
+        )
+
+
+@pytest.mark.anyio
+async def test_markup_schemas_say_wiki_when_translation_disabled(monkeypatch):
+    """With DISABLE_JIRA_MARKUP_TRANSLATION set, the text is stored verbatim.
+
+    On Server/DC that means wiki markup, so a schema that still says "in
+    Markdown format" tells the model to send the one format that gets stored
+    as literal text.
+    """
+    described = await _markup_descriptions(monkeypatch, "true")
+
+    for field, description in described.items():
+        assert "wiki markup" in description, (
+            f"{field} still advertises Markdown only: {description[:160]}"
+        )
+        assert "in Markdown format" not in description, (
+            f"{field} kept the misleading wording: {description[:160]}"
+        )
+
+
+@pytest.mark.anyio
+async def test_update_issue_example_matches_advertised_format(monkeypatch):
+    """The worked example must match the format each deployment stores.
+
+    With translation disabled, Server/DC stores wiki markup verbatim but Cloud
+    still converts Markdown to ADF, so one wiki-only example would be stored as
+    a literal "h2." paragraph on Cloud.
+    """
+    on = await _markup_descriptions(monkeypatch, "false")
+    off = await _markup_descriptions(monkeypatch, "true")
+
+    assert "## Updated" in on["update_issue.fields"]
+    assert "h2. Updated" not in on["update_issue.fields"]
+
+    fields = off["update_issue.fields"]
+    server_ex = fields.index("Example (Server/DC):")
+    cloud_ex = fields.index("Example (Cloud):")
+    assert "h2. Updated" in fields[server_ex:cloud_ex]
+    assert "## Updated" in fields[cloud_ex:]
+    assert "h2. Updated" not in fields[cloud_ex:]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "value,expected",
+    [("true", True), ("TRUE", True), ("false", False), ("", False), ("1", False)],
+)
+async def test_schema_flag_matches_config_flag(monkeypatch, value, expected):
+    """JiraConfig and the reloaded tool schemas must read the flag identically.
+
+    If these ever diverge the schemas start advertising a format the
+    conversion layer does not actually use, which is the bug in #1594.
+    """
+    from mcp_atlassian.jira.config import JiraConfig
+
+    monkeypatch.setenv("JIRA_URL", "https://jira.example.com")
+    monkeypatch.setenv("JIRA_PERSONAL_TOKEN", "token")
+    monkeypatch.setenv("DISABLE_JIRA_MARKUP_TRANSLATION", value)
+    assert JiraConfig.from_env().disable_jira_markup_translation is expected
+
+    described = await _markup_descriptions(monkeypatch, value)
+    for field, description in described.items():
+        assert ("wiki markup" in description) is expected, field
+
+
+@pytest.mark.anyio
+@pytest.mark.security_regression
+async def test_preview_workflow_checks_the_project_named_in_the_payload(
+    jira_client, mock_jira_fetcher
+):
+    """projectId inside preview_payload is checked against the allowlist."""
+    from mcp_atlassian.exceptions import ScopeViolationError
+
+    mock_jira_fetcher.ensure_project_id_allowed.side_effect = ScopeViolationError(
+        "Jira project '99' is outside the configured allowlist"
+    )
+
+    with pytest.raises(ToolError, match="outside the configured"):
+        await jira_client.call_tool(
+            "jira_preview_workflow",
+            {"preview_payload": json.dumps({"projectId": "99"})},
+        )
+
+    mock_jira_fetcher.ensure_project_id_allowed.assert_called_once_with("99")
+    mock_jira_fetcher.preview_workflow.assert_not_called()

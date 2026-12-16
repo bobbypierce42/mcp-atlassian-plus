@@ -6,6 +6,11 @@ organized by entity type for better maintainability and clarity.
 """
 
 from .agile import JiraBoard, JiraSprint
+from .board_settings import (
+    JiraBoardConfiguration,
+    JiraBoardFeatures,
+    JiraBoardSettings,
+)
 from .comment import JiraComment
 from .common import (
     JiraAttachment,
@@ -33,6 +38,7 @@ from .metrics import (
     StatusTimeSummary,
 )
 from .project import JiraProject
+from .project_administration import JiraProjectAdministration, JiraProjectFeatures
 from .queue import (
     JiraQueue,
     JiraQueueIssuesResult,
@@ -60,7 +66,16 @@ from .sla import (
     TimeInStatusMetric,
     WorkingHoursConfig,
 )
+from .status_administration import JiraStatusDefinition, JiraStatusSearchPage
 from .workflow import JiraTransition
+from .workflow_admin import (
+    JiraWorkflowCapabilities,
+    JiraWorkflowDefinition,
+    JiraWorkflowReadResponse,
+    JiraWorkflowUpdateResponse,
+    JiraWorkflowValidationResult,
+)
+from .workflow_scheme import JiraWorkflowScheme
 from .worklog import JiraWorklog
 
 __all__ = [
@@ -81,8 +96,21 @@ __all__ = [
     "JiraWorklog",
     "JiraProject",
     "JiraTransition",
+    "JiraWorkflowDefinition",
+    "JiraWorkflowReadResponse",
+    "JiraWorkflowUpdateResponse",
+    "JiraWorkflowCapabilities",
+    "JiraWorkflowValidationResult",
+    "JiraWorkflowScheme",
     "JiraBoard",
+    "JiraBoardSettings",
+    "JiraBoardConfiguration",
+    "JiraBoardFeatures",
     "JiraSprint",
+    "JiraProjectAdministration",
+    "JiraProjectFeatures",
+    "JiraStatusDefinition",
+    "JiraStatusSearchPage",
     "JiraIssue",
     "JiraSearchResult",
     "JiraServiceDesk",

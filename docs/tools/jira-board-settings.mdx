@@ -1,0 +1,169 @@
+---
+title: "Jira Board Settings"
+description: "Inspect board configuration and update only officially supported settings"
+---
+
+### List Board Settings
+
+List visible Jira Software boards without changing configuration.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `board_name` | `string` | No | Optional board name filter. |
+| `project_key_or_id` | `string` | No | Optional project key or ID filter. |
+| `board_type` | `string` | No | Optional board type, such as scrum or kanban. |
+| `start_at` | `integer` | No | Starting index. |
+| `max_results` | `integer` | No | Maximum boards. |
+
+---
+
+### Get Board
+
+Retrieve one Jira Software board's metadata and location.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `board_id` | `integer` | Yes | Jira Software board ID. |
+
+---
+
+### Get Complete Board Settings
+
+Read a board, native configuration, feature states, and projects.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `board_id` | `integer` | Yes | Jira Software board ID. |
+
+---
+
+### Get Board Configuration
+
+Inspect board columns, status mappings, WIP constraints, estimation, and ranking.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `board_id` | `integer` | Yes | Jira Software board ID. |
+
+---
+
+### Get Board Features
+
+Inspect the feature states Jira exposes for a board.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `board_id` | `integer` | Yes | Jira Software board ID. |
+
+---
+
+### Get Board Projects
+
+Inspect projects associated with a board.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `board_id` | `integer` | Yes | Jira Software board ID. |
+| `full` | `boolean` | No | Use the full static project association view. Cannot be combined with start_at or max_results. |
+| `start_at` | `integer` | No | Starting index. |
+| `max_results` | `integer` | No | Maximum projects. |
+
+---
+
+### Get Board Quick Filters
+
+Inspect board quick filters; their definitions are not writable here.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `board_id` | `integer` | Yes | Jira Software board ID. |
+| `start_at` | `integer` | No | Starting index. |
+| `max_results` | `integer` | No | Maximum quick filters. |
+
+---
+
+### Get Board Property Keys
+
+List custom property keys stored on a board.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `board_id` | `integer` | Yes | Jira Software board ID. |
+
+---
+
+### Get Board Property
+
+Read one custom board property.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `board_id` | `integer` | Yes | Jira Software board ID. |
+| `property_key` | `string` | Yes | Custom board property key. |
+
+---
+
+### Toggle Board Feature
+
+Toggle a supported board feature with reread verification.
+
+<Note>This is a **write** tool. Disabled when `READ_ONLY_MODE=true`. Also requires `JIRA_ADMIN_WRITE_ENABLED=true`.</Note>
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `board_id` | `integer` | Yes | Jira Software board ID. |
+| `feature` | `string` | Yes | Official board feature key. |
+| `enabling` | `boolean` | Yes | Whether to enable the feature. |
+
+---
+
+### Set Board Property
+
+Set a custom board property with no-op detection and reread verification.
+
+<Note>This is a **write** tool. Disabled when `READ_ONLY_MODE=true`. Also requires `JIRA_ADMIN_WRITE_ENABLED=true`.</Note>
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `board_id` | `integer` | Yes | Jira Software board ID. |
+| `property_key` | `string` | Yes | Custom board property key. |
+| `value` | `string` | Yes | Property value as a JSON value string. |
+
+---
+
+### Delete Board Property
+
+Delete a custom board property and verify that it is gone.
+
+<Note>This is a **write** tool. Disabled when `READ_ONLY_MODE=true`. Also requires `JIRA_ADMIN_WRITE_ENABLED=true`.</Note>
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `board_id` | `integer` | Yes | Jira Software board ID. |
+| `property_key` | `string` | Yes | Custom board property key. |
+
+---
