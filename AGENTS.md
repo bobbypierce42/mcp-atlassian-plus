@@ -49,11 +49,11 @@ uv run pytest --cov=src/mcp_atlassian --cov-report=term-missing  # coverage
 
 ## Rules
 
-1. **Package management**: ONLY use `uv`, NEVER `pip`
-2. **Branching**: NEVER work on `main`, always create feature branches
+1. **Package management**: use `uv` for all dependency work, not `pip`; `uv.lock` is the source of truth
+2. **Branching**: work on feature branches, never on `main`
 3. **Type safety**: All functions require type hints
 4. **Testing**: New features need tests, bug fixes need regression tests
-5. **Commits**: Use trailers for attribution, never mention tools/AI
+5. **Commits**: use trailers for attribution; commit messages don't mention tools or AI
 6. **Commit types**: `feat`, `fix`, `docs`, `refactor`, `test`, `chore`, `perf`, `ci` — scopes: `jira`, `confluence`, `server`, `auth`, `docker`, `docs`
 7. **File hygiene**: Prefer editing existing files over creating new ones
 8. **Tool docs**: After changing tool signatures or registrations, run `uv run python scripts/generate_tool_docs.py` and commit the diff; CI (`Docs / check`) enforces this
@@ -76,7 +76,7 @@ uv run pytest --cov=src/mcp_atlassian --cov-report=term-missing  # coverage
 - **Cloud vs Server/DC**: API endpoints, field names, and auth methods differ. Always check `is_cloud` before assuming behavior.
 - **OAuth 2.0**: Supported on both Cloud and Server/Data Center. PAT is also available for Server/DC. Basic auth (user + API token) works on both Cloud and Server/DC.
 - **Read-only mode**: `READ_ONLY_MODE=true` blocks all write tools at server level.
-- **Type checking**: pre-commit runs **mypy** (strict mode).
+- **Type checking**: pre-commit runs mypy with a lenient config (see the TODOs in `.pre-commit-config.yaml`).
 - **Environment**: See `.env.example` for all configuration options (auth, proxy, SLA, filtering).
 
 ---
