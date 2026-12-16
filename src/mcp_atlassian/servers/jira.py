@@ -1,7 +1,7 @@
 """Jira FastMCP server instance and tool definitions."""
 
-import asyncio
 import base64
+import binascii
 import json
 import logging
 from pathlib import Path
@@ -14,7 +14,10 @@ from requests.exceptions import HTTPError
 
 from mcp_atlassian.exceptions import MCPAtlassianAuthenticationError
 from mcp_atlassian.jira.agile_governance import evaluate_board_governance
-from mcp_atlassian.jira.constants import DEFAULT_READ_JIRA_FIELDS
+from mcp_atlassian.jira.constants import (
+    DEFAULT_READ_JIRA_FIELDS,
+    markup_translation_disabled,
+)
 from mcp_atlassian.jira.forms_common import convert_datetime_to_timestamp
 from mcp_atlassian.jira.workflow_administration import (
     annotate_workflow_capabilities,
@@ -37,20 +40,25 @@ from mcp_atlassian.jira.workflow_schemes import (
 )
 from mcp_atlassian.models.jira import JiraAttachment
 from mcp_atlassian.models.jira.common import JiraUser
-from mcp_atlassian.servers.async_utils import run_jira_fetcher_call
+from mcp_atlassian.servers.async_utils import run_fetcher_call
 from mcp_atlassian.servers.dependencies import get_jira_fetcher
 from mcp_atlassian.servers.error_handling import ErrorPreservingFastMCP
 from mcp_atlassian.servers.helpers import resolve_transition
+from mcp_atlassian.servers.scope_guard import JIRA_SCOPE_POLICY, ToolScopeGuard
 from mcp_atlassian.utils.decorators import (
     check_admin_write_access,
     check_write_access,
 )
 from mcp_atlassian.utils.env import get_regex_env
+from mcp_atlassian.utils.io import open_confined
 from mcp_atlassian.utils.media import (
     ATTACHMENT_MAX_BYTES,
+    AttachmentBudget,
+    decode_text_attachment,
     fetch_and_encode_attachment,
     is_image_attachment,
 )
+from mcp_atlassian.utils.truncation import is_truncated
 
 logger = logging.getLogger(__name__)
 
@@ -70,10 +78,73 @@ ISSUE_KEY_PATTERN = get_regex_env(
     "JIRA_ISSUE_KEY_PATTERN", r"^[A-Z][A-Z0-9_]+-\d+(?:-\d+)*$"
 )
 PROJECT_KEY_PATTERN = get_regex_env("JIRA_PROJECT_KEY_PATTERN", r"^[A-Z][A-Z0-9_]+$")
+# Sub-object IDs are placed in REST paths after the parent the scope guard
+# checked, so each must stay one segment of the expected shape.
+NUMERIC_ID_PATTERN = r"^\d+$"
+FIELD_ID_PATTERN = r"^[A-Za-z0-9_]+$"
+
+
+async def _scope_fetcher(ctx: Context) -> Any:
+    # Looked up at call time so the guard uses the same dependency as the tools.
+    return await get_jira_fetcher(ctx)
+
+
+# With DISABLE_JIRA_MARKUP_TRANSLATION set, text is written to Jira exactly as
+# supplied, so on Server/DC the format Jira actually stores is wiki markup, not
+# Markdown. The schemas have to say so: the model writes whatever the description
+# asks for, and describing these fields as Markdown made it send Markdown that
+# was then stored as literal text (#1594). Read once at import time, like the key
+# patterns above, so it must be set in the environment (or .env) before start.
+_MARKUP_TRANSLATION_DISABLED = markup_translation_disabled()
+
+
+def _body_format(markdown: str, subject: str, *, brief: bool = False) -> str:
+    """Describe the markup format expected for a field written into Jira.
+
+    Args:
+        markdown: The existing description, returned unchanged while markup
+            translation is on, so the default tool schemas do not shift.
+        subject: How the field is named when describing the wiki case,
+            e.g. "Comment text".
+        brief: Use the shorter pass-through wording, for fields where the
+            longer Cloud/ADF note would not earn its space.
+
+    Returns:
+        The description for the current translation setting.
+    """
+    if not _MARKUP_TRANSLATION_DISABLED:
+        return markdown
+    if brief:
+        return (
+            f"{subject}. Server/DC: Jira wiki markup, passed through. Cloud: Markdown."
+        )
+    return (
+        f"{subject}. Server/DC: Jira wiki markup, passed through with no "
+        "conversion. Cloud: Markdown (converted to ADF)."
+    )
+
+
+# The worked example has to match the format the description just asked for, or
+# the model copies the wrong markup into the field. With translation disabled,
+# Server/DC stores wiki markup verbatim but Cloud still converts Markdown to ADF,
+# so each deployment type gets its own example.
+_MARKDOWN_FIELDS_EXAMPLE = (
+    '\'{"assignee": "user@example.com", "summary": "New Summary", '
+    '"description": "## Updated\\nMarkdown text"}\''
+)
+_UPDATE_FIELDS_EXAMPLE = (
+    "Example (Server/DC): "
+    '\'{"assignee": "user@example.com", "summary": "New Summary", '
+    '"description": "h2. Updated\\nWiki text"}\'. '
+    "Example (Cloud): " + _MARKDOWN_FIELDS_EXAMPLE
+    if _MARKUP_TRANSLATION_DISABLED
+    else "Example: " + _MARKDOWN_FIELDS_EXAMPLE
+)
 
 jira_mcp = ErrorPreservingFastMCP(
     name="Jira MCP Service",
     instructions="Provides tools for interacting with Atlassian Jira.",
+    tool_guard=ToolScopeGuard(JIRA_SCOPE_POLICY, _scope_fetcher),
 )
 
 _GET_ISSUE_INCLUDE_SECTIONS = frozenset(
@@ -84,6 +155,7 @@ _GET_ISSUE_INCLUDE_SECTIONS = frozenset(
         "changelog",
         "comments",
         "worklogs",
+        "epic_summary",
     }
 )
 _GET_ISSUE_INCLUDE_OUTPUT_KEYS: dict[str, str] = {
@@ -93,6 +165,7 @@ _GET_ISSUE_INCLUDE_OUTPUT_KEYS: dict[str, str] = {
     "changelog": "changelogs",
     "comments": "comments",
     "worklogs": "worklogs",
+    "epic_summary": "epic_summary",
 }
 _GET_ISSUE_INCLUDE_ALIASES = {
     "comment": "comments",
@@ -182,13 +255,75 @@ def _parse_visibility(
         ) from e
 
 
+def _merge_named_create_fields(
+    params: dict[str, Any],
+    components: list[str] | None,
+    extra_fields: dict[str, Any],
+) -> list[str | dict[str, Any]] | None:
+    """Take create_issue's named parameters out of additional_fields.
+
+    The tool passes these parameters by name and spreads additional_fields
+    after them, so a repeated key raised ``TypeError: got multiple values for
+    keyword argument``. An unset parameter takes the value from
+    additional_fields, an equal value is dropped, and a different value is
+    rejected. Components from both places are combined.
+
+    Args:
+        params: Named parameters other than components. Updated in place.
+        components: Component names from the components parameter.
+        extra_fields: Parsed additional_fields. Updated in place.
+
+    Returns:
+        The components to pass to create_issue, or None if there are none.
+
+    Raises:
+        ValueError: If a parameter and additional_fields disagree, or if
+            additional_fields has components that are not a list or string.
+    """
+    for name, current in params.items():
+        if name not in extra_fields:
+            continue
+        value = extra_fields.pop(name)
+        if current is None or current == "":
+            params[name] = value
+        elif value != current:
+            raise ValueError(
+                f"'{name}' is set both as a parameter and in additional_fields "
+                "with different values. Set it in one place."
+            )
+
+    if "components" not in extra_fields:
+        return list(components) if components else None
+    extra_components = extra_fields.pop("components")
+    if isinstance(extra_components, str):
+        extra_components = [
+            comp.strip() for comp in extra_components.split(",") if comp.strip()
+        ]
+    if not isinstance(extra_components, list):
+        raise ValueError(
+            "components in additional_fields must be a list or a "
+            "comma-separated string."
+        )
+    merged: list[str | dict[str, Any]] = [*(components or []), *extra_components]
+    return merged or None
+
+
+# Parameter names of JiraFetcher.update_issue, which receives the update
+# fields as **kwargs; a field with one of these names cannot be passed on.
+_RESERVED_ISSUE_UPDATE_KEYS = frozenset(
+    {"self", "issue_key", "fields", "return_fields"}
+)
+
+
 def _parse_additional_fields(
     additional_fields: dict[str, Any] | str | None,
+    param_name: str = "additional_fields",
 ) -> dict[str, Any]:
     """Parse additional_fields from dict or JSON string.
 
     Args:
         additional_fields: Dict, JSON string, or None.
+        param_name: Argument name used in error messages.
 
     Returns:
         Parsed dict of additional fields.
@@ -201,16 +336,16 @@ def _parse_additional_fields(
     if isinstance(additional_fields, dict):
         return additional_fields
     if isinstance(additional_fields, str):
+        if not additional_fields.strip():
+            return {}
         try:
             parsed = json.loads(additional_fields)
             if not isinstance(parsed, dict):
-                raise ValueError(
-                    "Parsed additional_fields is not a JSON object (dict)."
-                )
+                raise ValueError(f"{param_name} is not a JSON object (dict).")
             return parsed
         except json.JSONDecodeError as e:
-            raise ValueError(f"additional_fields is not valid JSON: {e}") from e
-    raise ValueError("additional_fields must be a dictionary or JSON string.")
+            raise ValueError(f"{param_name} is not valid JSON: {e}") from e
+    raise ValueError(f"{param_name} must be a dictionary or JSON string.")
 
 
 def _parse_admin_json_object(
@@ -611,6 +746,10 @@ def _parse_request_field_values(
     request_field_values: dict[str, Any] | str,
 ) -> dict[str, Any]:
     """Parse request_field_values from dict or JSON string."""
+    if isinstance(request_field_values, str) and not request_field_values.strip():
+        raise ValueError(
+            "request_field_values is not valid JSON: value must not be blank."
+        )
     try:
         return _parse_additional_fields(request_field_values)
     except ValueError as e:
@@ -674,6 +813,86 @@ def _parse_attachments(
     return parsed
 
 
+def _parse_base64_attachments(
+    attachments_base64: str | None,
+) -> list[dict[str, Any]]:
+    """Parse and decode issue attachments supplied as base64 content.
+
+    Each entry must be an object with a ``filename`` and base64-encoded
+    ``content_base64``. Decoding happens here so the client layer only ever
+    deals with raw bytes, never with the server's filesystem.
+
+    Args:
+        attachments_base64: JSON array string of attachment objects, or None
+
+    Returns:
+        A list of ``{"filename": str, "content": bytes}`` dicts, empty if
+        nothing was supplied
+
+    Raises:
+        ValueError: If the JSON, an entry or a filename is invalid, or if the
+            content is undecodable, empty, or over ``ATTACHMENT_MAX_BYTES``
+    """
+    stripped = (attachments_base64 or "").strip()
+    if not stripped:
+        return []
+
+    try:
+        parsed = json.loads(stripped)
+    except json.JSONDecodeError as e:
+        msg = f"attachments_base64 is not valid JSON: {e}"
+        raise ValueError(msg) from e
+
+    if not isinstance(parsed, list):
+        raise ValueError(
+            "attachments_base64 must be a JSON array of attachment objects."
+        )
+
+    decoded: list[dict[str, Any]] = []
+    for index, item in enumerate(parsed):
+        if not isinstance(item, dict):
+            raise ValueError(
+                f"attachments_base64[{index}] must be an object with "
+                "'filename' and 'content_base64'."
+            )
+
+        filename = item.get("filename")
+        if not filename or not isinstance(filename, str):
+            raise ValueError(f"attachments_base64[{index}] requires a 'filename'.")
+
+        content_base64 = item.get("content_base64")
+        if not isinstance(content_base64, str):
+            raise ValueError(
+                f"attachments_base64[{index}] ({filename}) requires 'content_base64'."
+            )
+
+        try:
+            content = base64.b64decode(content_base64, validate=True)
+        except (binascii.Error, ValueError) as e:
+            msg = (
+                f"attachments_base64[{index}] ({filename}) has invalid "
+                f"base64 content: {e}"
+            )
+            raise ValueError(msg) from e
+
+        if not content:
+            raise ValueError(f"attachments_base64[{index}] ({filename}) is empty.")
+        if len(content) > ATTACHMENT_MAX_BYTES:
+            raise ValueError(
+                f"attachments_base64[{index}] ({filename}) exceeds the "
+                f"{ATTACHMENT_MAX_BYTES // (1024 * 1024)} MiB inline limit."
+            )
+
+        decoded.append({"filename": filename, "content": content})
+
+    return decoded
+
+
+WORKLOGS_TRUNCATED_MESSAGE = (
+    "Worklogs truncated at the worklog read limit; the issue has more worklogs."
+)
+
+
 @jira_mcp.tool(
     tags={"jira", "read", "toolset:jira_users"},
     annotations={"title": "Get User Profile", "readOnlyHint": True},
@@ -686,13 +905,29 @@ async def get_user_profile(
             description="Identifier for the user (e.g., email address 'user@example.com', username 'johndoe', account ID 'accountid:...', or key for Server/DC)."
         ),
     ],
+    expand: Annotated[
+        str | None,
+        Field(
+            description=(
+                "Optional comma-separated sections to include when "
+                "user_identifier is 'me', e.g. 'groups' or "
+                "'groups,applicationRoles'."
+            ),
+            default=None,
+        ),
+    ] = None,
 ) -> str:
     """
-    Retrieve profile information for a specific Jira user.
+    Retrieve profile information for a Jira user.
+
+    Use ``user_identifier="me"`` to return the account authenticated for the
+    current request directly from Jira's ``/myself`` endpoint. This path does
+    not require Browse Users permission.
 
     Args:
         ctx: The FastMCP context.
         user_identifier: User identifier (email, username, key, or account ID).
+        expand: Optional sections to include for the ``me`` lookup.
 
     Returns:
         JSON string representing the Jira user profile object, or an error object if not found.
@@ -702,8 +937,15 @@ async def get_user_profile(
     """
     jira = await get_jira_fetcher(ctx)
     try:
-        user: JiraUser = jira.get_user_profile_by_identifier(user_identifier)
-        result = user.to_simplified_dict()
+        if user_identifier.lower() == "me":
+            result = await run_fetcher_call(
+                jira.get_current_user_profile, expand=expand
+            )
+        else:
+            user: JiraUser = await run_fetcher_call(
+                jira.get_user_profile_by_identifier, user_identifier
+            )
+            result = user.to_simplified_dict()
         response_data = {"success": True, "user": result}
     except Exception as e:
         error_message = ""
@@ -820,7 +1062,8 @@ async def search_assignable_users(
             ensure_ascii=False,
         )
     try:
-        users = jira.search_assignable_users(
+        users = await run_fetcher_call(
+            jira.search_assignable_users,
             query=query,
             project_key=project_key,
             issue_key=issue_key,
@@ -882,7 +1125,7 @@ async def get_issue_watchers(
         ValueError: If the Jira client is not configured or available.
     """
     jira = await get_jira_fetcher(ctx)
-    result = jira.get_issue_watchers(issue_key)
+    result = await run_fetcher_call(jira.get_issue_watchers, issue_key)
     return json.dumps(result, indent=2, ensure_ascii=False)
 
 
@@ -927,7 +1170,7 @@ async def add_watcher(
         ValueError: If the Jira client is not configured or available.
     """
     jira = await get_jira_fetcher(ctx)
-    result = jira.add_watcher(issue_key, user_identifier)
+    result = await run_fetcher_call(jira.add_watcher, issue_key, user_identifier)
     return json.dumps(result, indent=2, ensure_ascii=False)
 
 
@@ -978,7 +1221,9 @@ async def remove_watcher(
         ValueError: If the Jira client is not configured or available.
     """
     jira = await get_jira_fetcher(ctx)
-    result = jira.remove_watcher(issue_key, username=username, account_id=account_id)
+    result = await run_fetcher_call(
+        jira.remove_watcher, issue_key, username=username, account_id=account_id
+    )
     return json.dumps(result, indent=2, ensure_ascii=False)
 
 
@@ -1003,9 +1248,9 @@ async def get_issue(
                 "You may also provide a single field as a string (e.g., 'duedate'). "
                 "Use '*all' for all fields (including custom fields), or omit for essential fields only."
             ),
-            default=",".join(DEFAULT_READ_JIRA_FIELDS),
+            default=",".join(sorted(DEFAULT_READ_JIRA_FIELDS)),
         ),
-    ] = ",".join(DEFAULT_READ_JIRA_FIELDS),
+    ] = ",".join(sorted(DEFAULT_READ_JIRA_FIELDS)),
     expand: Annotated[
         str | None,
         Field(
@@ -1048,11 +1293,46 @@ async def get_issue(
                 "(Optional) Comma-separated sections to inline "
                 "in the response, avoiding extra tool calls. "
                 "Supported: all, remote_links, transitions, "
-                "watchers, changelog, comments, worklogs"
+                "watchers, changelog, comments, worklogs, epic_summary. "
+                "'epic_summary' only applies when the issue is an Epic: "
+                "it adds child-issue aggregations (counts by status, "
+                "assignee, and type, plus a completion percentage). By "
+                "default the summary is aggregate-only; set "
+                "'epic_summary_children=true' to also inline a compact "
+                "child list. "
+                "Note: transitions inlined via include are "
+                "lightweight (no required_fields). Use "
+                "jira_get_transitions with expand_fields=true "
+                "for full field metadata."
             ),
             default=None,
         ),
     ] = None,
+    epic_summary_children: Annotated[
+        bool,
+        Field(
+            description=(
+                "When true and 'epic_summary' is included on an Epic, also "
+                "inline a compact list of child issues (key, status, "
+                "assignee) alongside the aggregates. Ignored unless "
+                "'epic_summary' is requested and the issue is an Epic."
+            ),
+            default=False,
+        ),
+    ] = False,
+    max_epic_children: Annotated[
+        int,
+        Field(
+            description=(
+                "Maximum number of child issues to aggregate for "
+                "'epic_summary' (1-500). If the cap is reached the summary "
+                "sets 'truncated': true."
+            ),
+            default=100,
+            ge=1,
+            le=500,
+        ),
+    ] = 100,
     use_display_names: Annotated[
         bool,
         Field(
@@ -1070,8 +1350,12 @@ async def get_issue(
 
     Includes Epic links and relationship information. Use the
     ``include`` parameter to inline enrichments (remote_links,
-    transitions, watchers, changelog, comments, worklogs) so that
-    separate tool calls are not needed.
+    transitions, watchers, changelog, comments, worklogs, epic_summary)
+    so that separate tool calls are not needed. The ``epic_summary``
+    section only applies when the issue is an Epic and adds child-issue
+    aggregations (counts by status, assignee, and type, plus a
+    completion percentage); it is aggregate-only unless
+    ``epic_summary_children`` is set.
 
     Args:
         ctx: The FastMCP context.
@@ -1082,6 +1366,9 @@ async def get_issue(
         properties: Issue properties to return.
         update_history: Whether to update issue view history.
         include: Comma-separated enrichment sections to inline.
+        epic_summary_children: Inline a compact child list with
+            ``epic_summary`` (aggregate-only by default).
+        max_epic_children: Cap on children aggregated for ``epic_summary``.
         use_display_names: Opt into human-readable custom field keys.
 
     Returns:
@@ -1110,7 +1397,7 @@ async def get_issue(
     expand = _merge_expand(expand, expand_additions)
 
     # Fetch the issue (with augmented expand) without blocking the event loop.
-    issue = await run_jira_fetcher_call(
+    issue = await run_fetcher_call(
         jira.get_issue,
         issue_key=issue_key,
         fields=fields_list,
@@ -1137,27 +1424,56 @@ async def get_issue(
     # Enrichments that require separate API calls
     if "remote_links" in include_sections:
         try:
-            result["remote_links"] = jira.get_remote_issue_links(issue_key)
+            result["remote_links"] = await run_fetcher_call(
+                jira.get_remote_issue_links, issue_key
+            )
         except Exception:  # noqa: BLE001
             result["remote_links"] = []
 
     if "transitions" in include_sections:
         try:
-            result["transitions"] = jira.get_available_transitions(issue_key)
+            result["transitions"] = await run_fetcher_call(
+                jira.get_available_transitions, issue_key
+            )
         except Exception:  # noqa: BLE001
             result["transitions"] = []
 
     if "watchers" in include_sections:
         try:
-            result["watchers"] = jira.get_issue_watchers(issue_key)
+            result["watchers"] = await run_fetcher_call(
+                jira.get_issue_watchers, issue_key
+            )
         except Exception:  # noqa: BLE001
             result["watchers"] = {}
 
     if "worklogs" in include_sections:
         try:
-            result["worklogs"] = jira.get_worklogs(issue_key)
+            result["worklogs"] = await run_fetcher_call(jira.get_worklogs, issue_key)
         except Exception:  # noqa: BLE001
             result["worklogs"] = []
+        if is_truncated(result["worklogs"]):
+            result["truncated"] = True
+            result["hint"] = WORKLOGS_TRUNCATED_MESSAGE
+
+    if "epic_summary" in include_sections:
+        # Gate on the already-fetched issue type: a non-Epic makes ZERO
+        # child calls and is reported as not-applicable rather than
+        # silently dropping the requested section.
+        issue_type_name = issue.issue_type.name if issue.issue_type else ""
+        if not await run_fetcher_call(jira._is_epic_issue_type, issue_type_name):
+            result["epic_summary"] = {
+                "applicable": False,
+                "reason": "not_epic",
+            }
+        else:
+            summary = await run_fetcher_call(
+                jira.get_epic_summary,
+                epic_key=issue_key,
+                max_children=max_epic_children,
+                include_children=epic_summary_children,
+            )
+            summary["applicable"] = True
+            result["epic_summary"] = summary
 
     return json.dumps(result, indent=2, ensure_ascii=False)
 
@@ -1190,9 +1506,9 @@ async def search(
                 "(Optional) Comma-separated fields to return in the results. "
                 "Use '*all' for all fields, or specify individual fields like 'summary,status,assignee,priority'"
             ),
-            default=",".join(DEFAULT_READ_JIRA_FIELDS),
+            default=",".join(sorted(DEFAULT_READ_JIRA_FIELDS)),
         ),
-    ] = ",".join(DEFAULT_READ_JIRA_FIELDS),
+    ] = ",".join(sorted(DEFAULT_READ_JIRA_FIELDS)),
     limit: Annotated[
         int,
         Field(description="Maximum number of results (1-50)", default=10, ge=1),
@@ -1267,7 +1583,7 @@ async def search(
     if use_display_names:
         expand = _merge_expand(expand, ["names"])
 
-    search_result = await run_jira_fetcher_call(
+    search_result = await run_fetcher_call(
         jira.search_issues,
         jql=jql,
         fields=fields_list,
@@ -1317,7 +1633,9 @@ async def search_fields(
         JSON string representing a list of matching field definitions.
     """
     jira = await get_jira_fetcher(ctx)
-    result = jira.search_fields(keyword, limit=limit, refresh=refresh)
+    result = await run_fetcher_call(
+        jira.search_fields, keyword, limit=limit, refresh=refresh
+    )
     return json.dumps(result, indent=2, ensure_ascii=False)
 
 
@@ -1409,7 +1727,8 @@ async def get_field_options(
         str,
         Field(
             description="Custom field ID (e.g., 'customfield_10001'). "
-            "Use jira_search_fields to find field IDs."
+            "Use jira_search_fields to find field IDs.",
+            pattern=FIELD_ID_PATTERN,
         ),
     ],
     context_id: Annotated[
@@ -1418,6 +1737,7 @@ async def get_field_options(
             description="Field context ID (Cloud only). "
             "If omitted, auto-resolves to the global context.",
             default=None,
+            pattern=NUMERIC_ID_PATTERN,
         ),
     ] = None,
     project_key: Annotated[
@@ -1485,7 +1805,8 @@ async def get_field_options(
         JSON string with the list of available options.
     """
     jira = await get_jira_fetcher(ctx)
-    options = jira.get_field_options(
+    options = await run_fetcher_call(
+        jira.get_field_options,
         field_id=field_id,
         context_id=context_id,
         project_key=project_key,
@@ -1536,8 +1857,8 @@ async def get_project_issues(
         JSON string representing the search results including pagination info.
     """
     jira = await get_jira_fetcher(ctx)
-    search_result = jira.get_project_issues(
-        project_key=project_key, start=start_at, limit=limit
+    search_result = await run_fetcher_call(
+        jira.get_project_issues, project_key=project_key, start=start_at, limit=limit
     )
     result = search_result.to_simplified_dict()
     return json.dumps(result, indent=2, ensure_ascii=False)
@@ -1556,19 +1877,31 @@ async def get_transitions(
             pattern=ISSUE_KEY_PATTERN,
         ),
     ],
+    expand_fields: Annotated[
+        bool,
+        Field(
+            description=(
+                "Whether to expand transition field metadata. When true, "
+                "requests required field details (allowed values, schema) "
+                "for each transition. Defaults to false (lightweight)."
+            ),
+        ),
+    ] = False,
 ) -> str:
     """Get available status transitions for a Jira issue.
 
     Args:
         ctx: The FastMCP context.
         issue_key: Jira issue key.
+        expand_fields: Whether to include required field metadata.
 
     Returns:
         JSON string representing a list of available transitions.
     """
     jira = await get_jira_fetcher(ctx)
-    # Underlying method returns list[dict] in the desired format
-    transitions = jira.get_available_transitions(issue_key)
+    transitions = await run_fetcher_call(
+        jira.get_available_transitions, issue_key, expand_fields=expand_fields
+    )
     return json.dumps(transitions, indent=2, ensure_ascii=False)
 
 
@@ -1617,7 +1950,7 @@ async def list_workflows(
 ) -> str:
     """List Jira Cloud workflow definitions without changing any configuration."""
     jira = await get_jira_fetcher(ctx)
-    result = await run_jira_fetcher_call(
+    result = await run_fetcher_call(
         jira.list_workflows,
         workflow_name=workflow_name,
         query_string=query_string,
@@ -1649,7 +1982,7 @@ async def get_workflow(
 ) -> str:
     """Retrieve one complete Jira Cloud workflow graph and related statuses."""
     jira = await get_jira_fetcher(ctx)
-    snapshot = await run_jira_fetcher_call(
+    snapshot = await run_fetcher_call(
         jira.get_workflow_snapshot,
         workflow_id=workflow_id,
         workflow_name=workflow_name,
@@ -1690,7 +2023,7 @@ async def list_statuses(
 ) -> str:
     """List Jira Cloud status definitions, preserving their exact IDs and scope."""
     jira = await get_jira_fetcher(ctx)
-    statuses = await run_jira_fetcher_call(
+    statuses = await run_fetcher_call(
         jira.list_statuses,
         project_id=project_id,
         include_global_statuses=include_global_statuses,
@@ -1715,7 +2048,7 @@ async def get_status(
 ) -> str:
     """Retrieve one Jira Cloud status definition by ID or name."""
     jira = await get_jira_fetcher(ctx)
-    status = await run_jira_fetcher_call(jira.get_status, status_id_or_name)
+    status = await run_fetcher_call(jira.get_status, status_id_or_name)
     return json.dumps(status, indent=2, ensure_ascii=False)
 
 
@@ -1761,7 +2094,7 @@ async def map_statuses(
 ) -> str:
     """Map exact Jira status IDs to the workflows and projects that use them."""
     jira = await get_jira_fetcher(ctx)
-    status_map = await run_jira_fetcher_call(
+    status_map = await run_fetcher_call(
         jira.map_statuses,
         status_ids=_parse_admin_id_list(status_ids, "status_ids"),
         project_id=project_id,
@@ -1795,7 +2128,7 @@ async def get_workflow_capabilities(
 ) -> str:
     """Retrieve Jira's supported workflow rule capabilities."""
     jira = await get_jira_fetcher(ctx)
-    capabilities = await run_jira_fetcher_call(
+    capabilities = await run_fetcher_call(
         jira.get_workflow_capabilities,
         workflow_id=workflow_id,
         project_id=project_id,
@@ -1824,7 +2157,7 @@ async def get_workflow_rule_schemas(
 ) -> str:
     """Return parameter names, types, cardinality, and allowed values for native rules."""
     jira = await get_jira_fetcher(ctx)
-    schemas = await run_jira_fetcher_call(
+    schemas = await run_fetcher_call(
         jira.get_workflow_rule_schemas,
         rule_keys=_parse_admin_id_list(rule_keys, "rule_keys"),
     )
@@ -1841,7 +2174,7 @@ async def list_workflow_versions(
 ) -> str:
     """List retained Jira workflow versions; Jira history is time-limited."""
     jira = await get_jira_fetcher(ctx)
-    versions = await run_jira_fetcher_call(jira.list_workflow_versions, workflow_id)
+    versions = await run_fetcher_call(jira.list_workflow_versions, workflow_id)
     return json.dumps(versions, indent=2, ensure_ascii=False)
 
 
@@ -1858,7 +2191,7 @@ async def get_workflow_version(
 ) -> str:
     """Read one retained workflow version from Jira's official history API."""
     jira = await get_jira_fetcher(ctx)
-    workflow_version = await run_jira_fetcher_call(
+    workflow_version = await run_fetcher_call(
         jira.get_workflow_version, workflow_id, version
     )
     return json.dumps(workflow_version, indent=2, ensure_ascii=False)
@@ -1878,7 +2211,7 @@ async def preview_workflow(
     """Preview a project's workflows without applying a workflow change."""
     jira = await get_jira_fetcher(ctx)
     payload = _parse_admin_json_object(preview_payload, "preview_payload")
-    preview = await run_jira_fetcher_call(jira.preview_workflow, payload)
+    preview = await run_fetcher_call(jira.preview_workflow, payload)
     return json.dumps(preview, indent=2, ensure_ascii=False)
 
 
@@ -1899,7 +2232,7 @@ async def export_workflow(
 ) -> str:
     """Export a complete normalized workflow/status snapshot with a stable hash."""
     jira = await get_jira_fetcher(ctx)
-    snapshot = await run_jira_fetcher_call(
+    snapshot = await run_fetcher_call(
         jira.get_workflow_snapshot,
         workflow_id=workflow_id,
         workflow_name=workflow_name,
@@ -1917,22 +2250,32 @@ async def export_workflow(
 
 
 @jira_mcp.tool(
-    tags={"jira", "read", "toolset:jira_workflows"},
-    annotations={"title": "Snapshot Workflow", "readOnlyHint": True},
+    tags={"jira", "write", "toolset:jira_workflows"},
+    annotations={"title": "Snapshot Workflow", "destructiveHint": True},
 )
+@check_write_access
 async def snapshot_workflow(
     ctx: Context,
     workflow_id: Annotated[str, Field(description="Workflow entity ID.")],
     path: Annotated[
         str,
-        Field(description="Local JSON path where the normalized snapshot is saved."),
+        Field(
+            description=(
+                "JSON file path inside the server's file directory "
+                "(MCP_ATLASSIAN_FILES_DIR) where the snapshot is saved."
+            )
+        ),
     ],
 ) -> str:
-    """Save a normalized workflow snapshot locally without changing Jira."""
+    """Save a normalized workflow snapshot locally without changing Jira.
+
+    The file is written inside the server's confined file directory and
+    replaces an existing file of the same name.
+    """
     if not path.strip():
         raise ValueError("path is required")
     jira = await get_jira_fetcher(ctx)
-    snapshot = await run_jira_fetcher_call(
+    snapshot = await run_fetcher_call(
         jira.get_workflow_snapshot,
         workflow_id=workflow_id,
         workflow_name=None,
@@ -1943,12 +2286,10 @@ async def snapshot_workflow(
         "statuses": normalized["statuses"],
         "hash": workflow_hash(normalized),
     }
-    target = Path(path).expanduser()
-    if not target.parent.exists():
-        raise ValueError(f"Snapshot parent directory does not exist: {target.parent}")
-    target.write_text(
-        json.dumps(saved, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-    )
+    data = (json.dumps(saved, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    with open_confined(path, "wb") as handle:
+        handle.write(data)
+        target = Path(handle.name)
     return json.dumps(
         {"workflow_id": workflow_id, "path": str(target), "hash": saved["hash"]},
         indent=2,
@@ -1975,7 +2316,7 @@ async def diff_workflow(
     """Produce a deterministic diff without validating or applying a change."""
     jira = await get_jira_fetcher(ctx)
     candidate = _parse_admin_json_object(candidate_workflow, "candidate_workflow")
-    current_snapshot = await run_jira_fetcher_call(
+    current_snapshot = await run_fetcher_call(
         jira.get_workflow_snapshot,
         workflow_id=workflow_id,
         workflow_name=None,
@@ -2026,9 +2367,7 @@ async def validate_workflow_update(
         "ERROR",
         "WARNING",
     ]
-    validation = await run_jira_fetcher_call(
-        jira.validate_workflow_update, payload, levels
-    )
+    validation = await run_fetcher_call(jira.validate_workflow_update, payload, levels)
     result = {
         "target": "workflow-update",
         "write_performed": False,
@@ -2101,7 +2440,7 @@ async def apply_workflow_update(
             ensure_ascii=False,
         )
 
-    current_snapshot = await run_jira_fetcher_call(
+    current_snapshot = await run_fetcher_call(
         jira.get_workflow_snapshot,
         workflow_id=workflow_id,
         workflow_name=None,
@@ -2144,7 +2483,7 @@ async def apply_workflow_update(
             ensure_ascii=False,
         )
 
-    capabilities = await run_jira_fetcher_call(
+    capabilities = await run_fetcher_call(
         jira.get_workflow_capabilities, workflow_id=workflow_id
     )
     capabilities = annotate_workflow_capabilities(capabilities)
@@ -2186,9 +2525,7 @@ async def apply_workflow_update(
         "ERROR",
         "WARNING",
     ]
-    validation = await run_jira_fetcher_call(
-        jira.validate_workflow_update, payload, levels
-    )
+    validation = await run_fetcher_call(jira.validate_workflow_update, payload, levels)
     validation_errors = validation.get("errors")
     malformed_errors = validation_errors is not None and not isinstance(
         validation_errors, list
@@ -2212,12 +2549,12 @@ async def apply_workflow_update(
             ensure_ascii=False,
         )
 
-    apply_response = await run_jira_fetcher_call(jira.apply_workflow_update, payload)
+    apply_response = await run_fetcher_call(jira.apply_workflow_update, payload)
     task_id = _task_id_from_response(apply_response)
     task_result = None
     if isinstance(task_id, str) and task_id:
-        task_result = await run_jira_fetcher_call(jira.wait_for_task, task_id)
-    reread_snapshot = await run_jira_fetcher_call(
+        task_result = await run_fetcher_call(jira.wait_for_task, task_id)
+    reread_snapshot = await run_fetcher_call(
         jira.get_workflow_snapshot,
         workflow_id=workflow_id,
         workflow_name=None,
@@ -2257,15 +2594,16 @@ async def apply_workflow_update(
     )
 
 
-async def _workflow_scheme_update_preflight(
+def _workflow_scheme_update_preflight(
     jira: Any,
     candidate: dict[str, Any],
     scheme_id: str,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
-    """Read and compare one scheme before any mapping or write operation."""
-    current_schemes = await run_jira_fetcher_call(
-        jira.read_workflow_schemes, workflow_scheme_ids=[scheme_id]
-    )
+    """Read and compare one scheme before any mapping or write operation.
+
+    Blocking: call through ``run_fetcher_call`` so it runs in a worker thread.
+    """
+    current_schemes = jira.read_workflow_schemes(workflow_scheme_ids=[scheme_id])
     if len(current_schemes) != 1:
         raise ValueError(
             f"Expected one workflow scheme, received {len(current_schemes)}"
@@ -2298,12 +2636,15 @@ async def _workflow_scheme_update_preflight(
     return current_read, current, result
 
 
-async def _add_workflow_scheme_mapping_preflight(
+def _add_workflow_scheme_mapping_preflight(
     jira: Any,
     candidate: dict[str, Any],
     result: dict[str, Any],
 ) -> None:
-    """Add required status mappings and reject incomplete scheme updates."""
+    """Add required status mappings and reject incomplete scheme updates.
+
+    Blocking: call through ``run_fetcher_call`` so it runs in a worker thread.
+    """
     if result.get("error") or not result["diff"]:
         return
     mapping_paths_changed = any(
@@ -2318,9 +2659,7 @@ async def _add_workflow_scheme_mapping_preflight(
     }
     if "defaultWorkflowId" in candidate:
         mapping_request["defaultWorkflowId"] = candidate["defaultWorkflowId"]
-    required_mappings = await run_jira_fetcher_call(
-        jira.get_required_workflow_scheme_mappings, mapping_request
-    )
+    required_mappings = jira.get_required_workflow_scheme_mappings(mapping_request)
     result["required_status_mappings"] = required_mappings
     required = any(
         isinstance(required_mappings.get(key), list) and required_mappings.get(key)
@@ -2357,7 +2696,7 @@ async def get_workflow_schemes(
 ) -> str:
     """Inspect workflow schemes without changing project mappings."""
     jira = await get_jira_fetcher(ctx)
-    schemes = await run_jira_fetcher_call(
+    schemes = await run_fetcher_call(
         jira.read_workflow_schemes,
         project_ids=_parse_admin_id_list(project_ids, "project_ids"),
         workflow_scheme_ids=_parse_admin_id_list(
@@ -2383,7 +2722,7 @@ async def get_workflow_scheme_project_associations(
 ) -> str:
     """Inspect which workflow schemes are assigned to Jira projects."""
     jira = await get_jira_fetcher(ctx)
-    associations = await run_jira_fetcher_call(
+    associations = await run_fetcher_call(
         jira.get_workflow_scheme_project_associations,
         _parse_admin_id_list(project_ids, "project_ids") or [],
     )
@@ -2411,7 +2750,7 @@ async def get_workflow_scheme_required_mappings(
     """Calculate status mappings Jira requires before a scheme update."""
     jira = await get_jira_fetcher(ctx)
     payload = _parse_admin_json_object(mapping_payload, "mapping_payload")
-    mappings = await run_jira_fetcher_call(
+    mappings = await run_fetcher_call(
         jira.get_required_workflow_scheme_mappings, payload
     )
     return json.dumps(mappings, indent=2, ensure_ascii=False)
@@ -2436,7 +2775,7 @@ async def assign_workflow_scheme_to_project(
     does not attempt to migrate issues or fall back to a different endpoint.
     """
     jira = await get_jira_fetcher(ctx)
-    before = await run_jira_fetcher_call(
+    before = await run_fetcher_call(
         jira.get_workflow_scheme_project_associations, [project_id]
     )
     current_scheme_id = _workflow_scheme_id_for_project(before, project_id)
@@ -2453,10 +2792,10 @@ async def assign_workflow_scheme_to_project(
             ensure_ascii=False,
         )
 
-    apply_response = await run_jira_fetcher_call(
+    apply_response = await run_fetcher_call(
         jira.assign_workflow_scheme_to_project, project_id, workflow_scheme_id
     )
-    after = await run_jira_fetcher_call(
+    after = await run_fetcher_call(
         jira.get_workflow_scheme_project_associations, [project_id]
     )
     after_scheme_id = _workflow_scheme_id_for_project(after, project_id)
@@ -2500,8 +2839,12 @@ async def validate_workflow_scheme_update(
     if not scheme_id:
         raise ValueError("update_payload.id is required")
     _require_workflow_version(candidate)
-    _, _, result = await _workflow_scheme_update_preflight(jira, candidate, scheme_id)
-    await _add_workflow_scheme_mapping_preflight(jira, candidate, result)
+    _, _, result = await run_fetcher_call(
+        _workflow_scheme_update_preflight, jira, candidate, scheme_id
+    )
+    await run_fetcher_call(
+        _add_workflow_scheme_mapping_preflight, jira, candidate, result
+    )
     if "error" not in result:
         result["validation"] = {
             "valid": True,
@@ -2526,7 +2869,7 @@ async def get_workflow_scheme_draft(
 ) -> str:
     """Read a classic workflow scheme draft without publishing it."""
     jira = await get_jira_fetcher(ctx)
-    draft = await run_jira_fetcher_call(jira.get_workflow_scheme_draft, scheme_id)
+    draft = await run_fetcher_call(jira.get_workflow_scheme_draft, scheme_id)
     return json.dumps(draft, indent=2, ensure_ascii=False)
 
 
@@ -2562,12 +2905,14 @@ async def update_workflow_scheme(
     if not scheme_id:
         raise ValueError("update_payload.id is required")
     _require_workflow_version(candidate)
-    _, current, result = await _workflow_scheme_update_preflight(
-        jira, candidate, scheme_id
+    _, current, result = await run_fetcher_call(
+        _workflow_scheme_update_preflight, jira, candidate, scheme_id
     )
     if result.get("error") or not result["diff"]:
         return json.dumps(result, indent=2, ensure_ascii=False)
-    await _add_workflow_scheme_mapping_preflight(jira, candidate, result)
+    await run_fetcher_call(
+        _add_workflow_scheme_mapping_preflight, jira, candidate, result
+    )
     if result.get("error"):
         return json.dumps(result, indent=2, ensure_ascii=False)
     if validate_only:
@@ -2583,12 +2928,12 @@ async def update_workflow_scheme(
         }
         return json.dumps(result, indent=2, ensure_ascii=False)
 
-    apply_response = await run_jira_fetcher_call(jira.update_workflow_scheme, candidate)
+    apply_response = await run_fetcher_call(jira.update_workflow_scheme, candidate)
     task_id = _task_id_from_response(apply_response)
     task_result = None
     if isinstance(task_id, str) and task_id:
-        task_result = await run_jira_fetcher_call(jira.wait_for_task, task_id)
-    reread_schemes = await run_jira_fetcher_call(
+        task_result = await run_fetcher_call(jira.wait_for_task, task_id)
+    reread_schemes = await run_fetcher_call(
         jira.read_workflow_schemes, workflow_scheme_ids=[scheme_id]
     )
     if len(reread_schemes) != 1:
@@ -2610,7 +2955,9 @@ async def update_workflow_scheme(
         if task_result is not None:
             unverified["task"] = task_result
         return json.dumps(unverified, indent=2, ensure_ascii=False)
-    reread = jira.workflow_scheme_update_projection(reread_schemes[0])
+    reread = await run_fetcher_call(
+        jira.workflow_scheme_update_projection, reread_schemes[0]
+    )
     verification_diff = diff_candidate_payload(
         _without_workflow_versions(reread),
         _without_workflow_versions(candidate),
@@ -2641,9 +2988,7 @@ async def create_workflow_scheme_draft(
     """Create a separate classic workflow scheme draft."""
     jira = await get_jira_fetcher(ctx)
     try:
-        existing = await run_jira_fetcher_call(
-            jira.get_workflow_scheme_draft, scheme_id
-        )
+        existing = await run_fetcher_call(jira.get_workflow_scheme_draft, scheme_id)
     except HTTPError as error:
         if not _is_not_found(error):
             raise
@@ -2660,8 +3005,8 @@ async def create_workflow_scheme_draft(
             indent=2,
             ensure_ascii=False,
         )
-    draft = await run_jira_fetcher_call(jira.create_workflow_scheme_draft, scheme_id)
-    reread = await run_jira_fetcher_call(jira.get_workflow_scheme_draft, scheme_id)
+    draft = await run_fetcher_call(jira.create_workflow_scheme_draft, scheme_id)
+    reread = await run_fetcher_call(jira.get_workflow_scheme_draft, scheme_id)
     return json.dumps(
         {
             "target": f"workflow-scheme-draft:{scheme_id}",
@@ -2693,16 +3038,16 @@ async def update_workflow_scheme_draft(
     jira = await get_jira_fetcher(ctx)
     payload = _parse_admin_json_object(update_payload, "update_payload")
     validate_workflow_scheme_draft_payload(payload)
-    before = await run_jira_fetcher_call(jira.get_workflow_scheme_draft, scheme_id)
+    before = await run_fetcher_call(jira.get_workflow_scheme_draft, scheme_id)
     initial = build_candidate_change_result(
         f"workflow-scheme-draft:{scheme_id}", before, payload
     )
     if not initial["diff"]:
         return json.dumps(initial, indent=2, ensure_ascii=False)
-    updated = await run_jira_fetcher_call(
+    updated = await run_fetcher_call(
         jira.update_workflow_scheme_draft, scheme_id, payload
     )
-    reread = await run_jira_fetcher_call(jira.get_workflow_scheme_draft, scheme_id)
+    reread = await run_fetcher_call(jira.get_workflow_scheme_draft, scheme_id)
     verification_diff = diff_candidate_payload(reread, payload)
     result = build_candidate_change_result(
         f"workflow-scheme-draft:{scheme_id}",
@@ -2741,8 +3086,8 @@ async def publish_workflow_scheme_draft(
     """Publish or validate a workflow scheme draft explicitly."""
     jira = await get_jira_fetcher(ctx)
     options = _parse_admin_json_object(mapping_options, "mapping_options")
-    before = await run_jira_fetcher_call(jira.get_workflow_scheme_draft, scheme_id)
-    published = await run_jira_fetcher_call(
+    before = await run_fetcher_call(jira.get_workflow_scheme_draft, scheme_id)
+    published = await run_fetcher_call(
         jira.publish_workflow_scheme_draft,
         scheme_id,
         options,
@@ -2765,15 +3110,15 @@ async def publish_workflow_scheme_draft(
         )
     task_id = _task_id_from_response(published)
     task_result = (
-        await run_jira_fetcher_call(jira.wait_for_task, task_id) if task_id else None
+        await run_fetcher_call(jira.wait_for_task, task_id) if task_id else None
     )
-    reread = await run_jira_fetcher_call(
+    reread = await run_fetcher_call(
         jira.read_workflow_schemes, workflow_scheme_ids=[scheme_id]
     )
     active_scheme = reread[0] if len(reread) == 1 else None
     remaining_draft: dict[str, Any] | None = None
     try:
-        remaining_draft = await run_jira_fetcher_call(
+        remaining_draft = await run_fetcher_call(
             jira.get_workflow_scheme_draft, scheme_id
         )
     except HTTPError as error:
@@ -2824,7 +3169,7 @@ async def list_board_settings(
 ) -> str:
     """List visible Jira Software boards without changing configuration."""
     jira = await get_jira_fetcher(ctx)
-    boards = await run_jira_fetcher_call(
+    boards = await run_fetcher_call(
         jira.list_board_settings,
         board_name=board_name,
         project_key_or_id=project_key_or_id,
@@ -2845,7 +3190,7 @@ async def get_board(
 ) -> str:
     """Retrieve one Jira Software board's metadata and location."""
     jira = await get_jira_fetcher(ctx)
-    board = await run_jira_fetcher_call(jira.get_board, board_id)
+    board = await run_fetcher_call(jira.get_board, board_id)
     return json.dumps(board, indent=2, ensure_ascii=False)
 
 
@@ -2860,12 +3205,10 @@ async def get_board_settings(
     """Read a board, native configuration, feature states, and projects."""
     jira = await get_jira_fetcher(ctx)
     result = {
-        "board": await run_jira_fetcher_call(jira.get_board, board_id),
-        "configuration": await run_jira_fetcher_call(
-            jira.get_board_configuration, board_id
-        ),
-        "features": await run_jira_fetcher_call(jira.get_board_features, board_id),
-        "projects": await run_jira_fetcher_call(jira.get_board_projects, board_id),
+        "board": await run_fetcher_call(jira.get_board, board_id),
+        "configuration": await run_fetcher_call(jira.get_board_configuration, board_id),
+        "features": await run_fetcher_call(jira.get_board_features, board_id),
+        "projects": await run_fetcher_call(jira.get_board_projects, board_id),
         "unsupported": [
             "Native column, WIP, estimation, ranking, and quick-filter definition writes are not exposed by the official board API."
         ],
@@ -2883,7 +3226,7 @@ async def get_board_configuration(
 ) -> str:
     """Inspect board columns, status mappings, WIP constraints, estimation, and ranking."""
     jira = await get_jira_fetcher(ctx)
-    configuration = await run_jira_fetcher_call(jira.get_board_configuration, board_id)
+    configuration = await run_fetcher_call(jira.get_board_configuration, board_id)
     return json.dumps(configuration, indent=2, ensure_ascii=False)
 
 
@@ -2897,7 +3240,7 @@ async def get_board_features(
 ) -> str:
     """Inspect the feature states Jira exposes for a board."""
     jira = await get_jira_fetcher(ctx)
-    features = await run_jira_fetcher_call(jira.get_board_features, board_id)
+    features = await run_fetcher_call(jira.get_board_features, board_id)
     return json.dumps(features, indent=2, ensure_ascii=False)
 
 
@@ -2924,7 +3267,7 @@ async def get_board_projects(
 ) -> str:
     """Inspect projects associated with a board."""
     jira = await get_jira_fetcher(ctx)
-    projects = await run_jira_fetcher_call(
+    projects = await run_fetcher_call(
         jira.get_board_projects,
         board_id,
         full=full,
@@ -2948,7 +3291,7 @@ async def get_board_quick_filters(
 ) -> str:
     """Inspect board quick filters; their definitions are not writable here."""
     jira = await get_jira_fetcher(ctx)
-    filters = await run_jira_fetcher_call(
+    filters = await run_fetcher_call(
         jira.get_board_quick_filters,
         board_id,
         start_at=start_at,
@@ -2967,7 +3310,7 @@ async def get_board_property_keys(
 ) -> str:
     """List custom property keys stored on a board."""
     jira = await get_jira_fetcher(ctx)
-    keys = await run_jira_fetcher_call(jira.get_board_property_keys, board_id)
+    keys = await run_fetcher_call(jira.get_board_property_keys, board_id)
     return json.dumps(keys, indent=2, ensure_ascii=False)
 
 
@@ -2982,7 +3325,7 @@ async def get_board_property(
 ) -> str:
     """Read one custom board property."""
     jira = await get_jira_fetcher(ctx)
-    property_value = await run_jira_fetcher_call(
+    property_value = await run_fetcher_call(
         jira.get_board_property, board_id, property_key
     )
     return json.dumps(property_value, indent=2, ensure_ascii=False)
@@ -3027,7 +3370,7 @@ async def toggle_board_feature(
 ) -> str:
     """Toggle a supported board feature with reread verification."""
     jira = await get_jira_fetcher(ctx)
-    before_response = await run_jira_fetcher_call(jira.get_board_features, board_id)
+    before_response = await run_fetcher_call(jira.get_board_features, board_id)
     before = _find_feature_entry(before_response, feature, board=True)
     if before is None:
         raise ValueError(
@@ -3050,10 +3393,10 @@ async def toggle_board_feature(
         raise ValueError(
             f"Board feature {feature!r} is toggle-locked by Jira; no write was attempted"
         )
-    apply_response = await run_jira_fetcher_call(
+    apply_response = await run_fetcher_call(
         jira.toggle_board_feature, board_id, feature, enabling=enabling
     )
-    after_response = await run_jira_fetcher_call(jira.get_board_features, board_id)
+    after_response = await run_fetcher_call(jira.get_board_features, board_id)
     after = _find_feature_entry(after_response, feature, board=True)
     verified = (
         after is not None and str(after.get("state", "")).upper() == desired_state
@@ -3093,7 +3436,7 @@ async def set_board_property(
     if len(serialized_candidate) > 32768:
         raise ValueError("value exceeds Jira's 32768-byte board property limit")
     try:
-        current_response = await run_jira_fetcher_call(
+        current_response = await run_fetcher_call(
             jira.get_board_property, board_id, property_key
         )
     except HTTPError as error:
@@ -3113,12 +3456,10 @@ async def set_board_property(
             indent=2,
             ensure_ascii=False,
         )
-    apply_response = await run_jira_fetcher_call(
+    apply_response = await run_fetcher_call(
         jira.set_board_property, board_id, property_key, candidate
     )
-    reread = await run_jira_fetcher_call(
-        jira.get_board_property, board_id, property_key
-    )
+    reread = await run_fetcher_call(jira.get_board_property, board_id, property_key)
     actual = reread.get("value")
     return json.dumps(
         {
@@ -3148,9 +3489,7 @@ async def delete_board_property(
     """Delete a custom board property and verify that it is gone."""
     jira = await get_jira_fetcher(ctx)
     try:
-        before = await run_jira_fetcher_call(
-            jira.get_board_property, board_id, property_key
-        )
+        before = await run_fetcher_call(jira.get_board_property, board_id, property_key)
     except HTTPError as error:
         if not _is_not_found(error):
             raise
@@ -3163,11 +3502,11 @@ async def delete_board_property(
             indent=2,
             ensure_ascii=False,
         )
-    apply_response = await run_jira_fetcher_call(
+    apply_response = await run_fetcher_call(
         jira.delete_board_property, board_id, property_key
     )
     try:
-        await run_jira_fetcher_call(jira.get_board_property, board_id, property_key)
+        await run_fetcher_call(jira.get_board_property, board_id, property_key)
     except HTTPError as error:
         if not _is_not_found(error):
             raise
@@ -3201,7 +3540,7 @@ async def get_project_administration(
 ) -> str:
     """Inspect a complete Jira Cloud project configuration snapshot."""
     jira = await get_jira_fetcher(ctx)
-    project = await run_jira_fetcher_call(
+    project = await run_fetcher_call(
         jira.get_project_administration, project_id_or_key, expand=expand
     )
     return json.dumps(project, indent=2, ensure_ascii=False)
@@ -3217,7 +3556,7 @@ async def get_project_features(
 ) -> str:
     """Inspect Jira Software project feature states."""
     jira = await get_jira_fetcher(ctx)
-    features = await run_jira_fetcher_call(jira.get_project_features, project_id_or_key)
+    features = await run_fetcher_call(jira.get_project_features, project_id_or_key)
     return json.dumps(features, indent=2, ensure_ascii=False)
 
 
@@ -3231,7 +3570,7 @@ async def get_project_statuses(
 ) -> str:
     """Inspect status/workflow mappings exposed for a project."""
     jira = await get_jira_fetcher(ctx)
-    statuses = await run_jira_fetcher_call(jira.get_project_statuses, project_id_or_key)
+    statuses = await run_fetcher_call(jira.get_project_statuses, project_id_or_key)
     return json.dumps(statuses, indent=2, ensure_ascii=False)
 
 
@@ -3245,9 +3584,7 @@ async def get_project_property_keys(
 ) -> str:
     """List custom property keys stored on a project."""
     jira = await get_jira_fetcher(ctx)
-    keys = await run_jira_fetcher_call(
-        jira.get_project_property_keys, project_id_or_key
-    )
+    keys = await run_fetcher_call(jira.get_project_property_keys, project_id_or_key)
     return json.dumps(keys, indent=2, ensure_ascii=False)
 
 
@@ -3262,7 +3599,7 @@ async def get_project_property(
 ) -> str:
     """Read one custom project property."""
     jira = await get_jira_fetcher(ctx)
-    property_value = await run_jira_fetcher_call(
+    property_value = await run_fetcher_call(
         jira.get_project_property, project_id_or_key, property_key
     )
     return json.dumps(property_value, indent=2, ensure_ascii=False)
@@ -3285,7 +3622,7 @@ async def set_project_feature_state(
     if desired_state not in {"ENABLED", "DISABLED"}:
         raise ValueError("state must be ENABLED or DISABLED")
     jira = await get_jira_fetcher(ctx)
-    before_response = await run_jira_fetcher_call(
+    before_response = await run_fetcher_call(
         jira.get_project_features, project_id_or_key
     )
     before = _find_feature_entry(before_response, feature_key, board=False)
@@ -3305,13 +3642,13 @@ async def set_project_feature_state(
             indent=2,
             ensure_ascii=False,
         )
-    apply_response = await run_jira_fetcher_call(
+    apply_response = await run_fetcher_call(
         jira.set_project_feature_state,
         project_id_or_key,
         feature_key,
         desired_state,
     )
-    after_response = await run_jira_fetcher_call(
+    after_response = await run_fetcher_call(
         jira.get_project_features, project_id_or_key
     )
     after = _find_feature_entry(after_response, feature_key, board=False)
@@ -3349,7 +3686,7 @@ async def set_project_property(
     jira = await get_jira_fetcher(ctx)
     candidate = _parse_admin_json_value(value, "value")
     try:
-        current_response = await run_jira_fetcher_call(
+        current_response = await run_fetcher_call(
             jira.get_project_property, project_id_or_key, property_key
         )
     except HTTPError as error:
@@ -3369,10 +3706,10 @@ async def set_project_property(
             indent=2,
             ensure_ascii=False,
         )
-    apply_response = await run_jira_fetcher_call(
+    apply_response = await run_fetcher_call(
         jira.set_project_property, project_id_or_key, property_key, candidate
     )
-    reread = await run_jira_fetcher_call(
+    reread = await run_fetcher_call(
         jira.get_project_property, project_id_or_key, property_key
     )
     actual = reread.get("value")
@@ -3404,7 +3741,7 @@ async def delete_project_property(
     """Delete a custom project property and verify that it is gone."""
     jira = await get_jira_fetcher(ctx)
     try:
-        before = await run_jira_fetcher_call(
+        before = await run_fetcher_call(
             jira.get_project_property, project_id_or_key, property_key
         )
     except HTTPError as error:
@@ -3419,11 +3756,11 @@ async def delete_project_property(
             indent=2,
             ensure_ascii=False,
         )
-    apply_response = await run_jira_fetcher_call(
+    apply_response = await run_fetcher_call(
         jira.delete_project_property, project_id_or_key, property_key
     )
     try:
-        await run_jira_fetcher_call(
+        await run_fetcher_call(
             jira.get_project_property, project_id_or_key, property_key
         )
     except HTTPError as error:
@@ -3460,11 +3797,9 @@ async def inspect_agile_governance(
 ) -> str:
     """Run read-only board/workflow alignment checks for Agile governance."""
     jira = await get_jira_fetcher(ctx)
-    board_configuration = await run_jira_fetcher_call(
-        jira.get_board_configuration, board_id
-    )
+    board_configuration = await run_fetcher_call(jira.get_board_configuration, board_id)
     workflow = (
-        await run_jira_fetcher_call(
+        await run_fetcher_call(
             jira.get_workflow, workflow_id=workflow_id, workflow_name=None
         )
         if workflow_id
@@ -3501,8 +3836,11 @@ async def get_worklog(
         JSON string representing the worklog entries.
     """
     jira = await get_jira_fetcher(ctx)
-    worklogs = jira.get_worklogs(issue_key)
-    result = {"worklogs": worklogs}
+    worklogs = await run_fetcher_call(jira.get_worklogs, issue_key)
+    result: dict[str, Any] = {"worklogs": worklogs}
+    if is_truncated(worklogs):
+        result["truncated"] = True
+        result["hint"] = WORKLOGS_TRUNCATED_MESSAGE
     return json.dumps(result, indent=2, ensure_ascii=False)
 
 
@@ -3519,28 +3857,37 @@ async def download_attachments(
             pattern=ISSUE_KEY_PATTERN,
         ),
     ],
+    decode_text: Annotated[
+        bool,
+        Field(
+            description=(
+                "Set to true to return UTF-8 or ASCII text attachments as readable "
+                "text with a filename header. Defaults to false (Base64)."
+            ),
+        ),
+    ] = False,
 ) -> list[TextContent | EmbeddedResource]:
     """Download attachments from a Jira issue.
 
-    Returns attachment contents as base64-encoded content so that they are
-    available over the MCP protocol without requiring filesystem access on
-    the server. Image attachments are returned as ``EmbeddedResource`` blobs;
-    all other attachments (documents, archives, etc.) are returned as
-    ``TextContent`` carrying a base64 payload, since many MCP clients only
-    forward ``EmbeddedResource`` blobs for recognized image MIME types and
-    otherwise drop the attachment (#1419).
+    Set ``decode_text`` to true to read UTF-8 or ASCII attachments such as
+    Markdown or CSV directly. Decoded attachments start with a filename header
+    followed by a blank line and the file contents. By default, images are
+    returned as ``EmbeddedResource`` blobs and other files as base64 in JSON
+    ``TextContent``. Binary files and files that cannot be decoded keep those
+    formats when decoding is enabled.
 
     Args:
         ctx: The FastMCP context.
         issue_key: Jira issue key.
+        decode_text: Return readable text for supported text attachments.
 
     Returns:
-        A list containing a text summary, one EmbeddedResource per
-        downloaded image attachment, and one TextContent (base64 payload)
-        per downloaded non-image attachment.
+        A text summary followed by one content block per downloaded attachment.
     """
     jira = await get_jira_fetcher(ctx)
-    result = jira.get_issue_attachment_contents(issue_key=issue_key)
+    result = await run_fetcher_call(
+        jira.get_issue_attachment_contents, issue_key=issue_key
+    )
 
     contents: list[TextContent | EmbeddedResource] = []
 
@@ -3558,7 +3905,8 @@ async def download_attachments(
     downloaded = 0
 
     for attachment in attachments:
-        data_bytes: bytes = attachment["data"]
+        # Release each raw body from the result as its content block is built.
+        data_bytes: bytes = attachment.pop("data")
         filename = attachment["filename"]
 
         if len(data_bytes) > ATTACHMENT_MAX_BYTES:
@@ -3574,11 +3922,19 @@ async def download_attachments(
             )
             continue
 
-        encoded = base64.b64encode(data_bytes).decode("ascii")
         mime_type = attachment.get("content_type", "application/octet-stream")
         downloaded += 1
 
         is_image, resolved_mime_type = is_image_attachment(mime_type, filename)
+        if decode_text and not is_image:
+            text = decode_text_attachment(data_bytes, mime_type, filename)
+            if text is not None:
+                contents.append(
+                    TextContent(type="text", text=f"Attachment: {filename}\n\n{text}")
+                )
+                continue
+
+        encoded = base64.b64encode(data_bytes).decode("ascii")
         if is_image:
             contents.append(
                 EmbeddedResource(
@@ -3678,7 +4034,7 @@ async def get_issue_images(
     jira = await get_jira_fetcher(ctx)
     contents: list[TextContent | ImageContent] = []
 
-    attachments = jira.get_issue_attachments(issue_key)
+    attachments = await run_fetcher_call(jira.get_issue_attachments, issue_key)
 
     # Filter to image attachments
     image_attachments: list[tuple[JiraAttachment, str]] = []
@@ -3709,43 +4065,36 @@ async def get_issue_images(
 
     fetched: list[dict[str, object]] = []
     failed: list[dict[str, object]] = []
+    budget = AttachmentBudget()
 
     for att, resolved_mime in image_attachments:
         filename = att.filename or "unknown"
 
-        if att.size > ATTACHMENT_MAX_BYTES:
-            failed.append(
-                {
-                    "filename": filename,
-                    "error": (
-                        f"Image is {att.size} bytes "
-                        "which exceeds the 50 MB inline limit."
-                    ),
-                }
-            )
+        if refusal := budget.refusal(att.size):
+            failed.append({"filename": filename, "error": f"Image is {refusal}"})
             continue
 
         if not att.url:
             failed.append({"filename": filename, "error": "No download URL"})
             continue
 
-        encoded, _, fetched_bytes = fetch_and_encode_attachment(
+        encoded, _, fetched_bytes = await run_fetcher_call(
+            fetch_and_encode_attachment,
             fetch_fn=jira.fetch_attachment_content,
             url=att.url,
             filename=filename,
             mime_type=resolved_mime,
+            max_bytes=budget.remaining,
         )
         if encoded is None:
             if fetched_bytes > 0:
-                error_msg = (
-                    f"Downloaded size {fetched_bytes} bytes "
-                    "exceeds the 50 MB inline limit."
-                )
+                error_msg = f"Downloaded size is {budget.refusal(fetched_bytes)}"
             else:
                 error_msg = "Fetch failed"
             failed.append({"filename": filename, "error": error_msg})
             continue
 
+        budget.spend(fetched_bytes)
         fetched.append({"filename": filename, "size": fetched_bytes})
         contents.append(
             ImageContent(
@@ -3818,7 +4167,8 @@ async def get_agile_boards(
         JSON string representing a list of board objects.
     """
     jira = await get_jira_fetcher(ctx)
-    boards = jira.get_all_agile_boards_model(
+    boards = await run_fetcher_call(
+        jira.get_all_agile_boards_model,
         board_name=board_name,
         project_key=project_key,
         board_type=board_type,
@@ -3859,9 +4209,9 @@ async def get_board_issues(
                 "Use '*all' for all fields, or specify individual "
                 "fields like 'summary,status,assignee,priority'"
             ),
-            default=",".join(DEFAULT_READ_JIRA_FIELDS),
+            default=",".join(sorted(DEFAULT_READ_JIRA_FIELDS)),
         ),
-    ] = ",".join(DEFAULT_READ_JIRA_FIELDS),
+    ] = ",".join(sorted(DEFAULT_READ_JIRA_FIELDS)),
     start_at: Annotated[
         int,
         Field(description="Starting index for pagination (0-based)", default=0, ge=0),
@@ -3897,7 +4247,8 @@ async def get_board_issues(
     if fields and fields != "*all":
         fields_list = [f.strip() for f in fields.split(",")]
 
-    search_result = jira.get_board_issues(
+    search_result = await run_fetcher_call(
+        jira.get_board_issues,
         board_id=board_id,
         jql=jql,
         fields=fields_list,
@@ -3942,8 +4293,12 @@ async def get_sprints_from_board(
         JSON string representing a list of sprint objects.
     """
     jira = await get_jira_fetcher(ctx)
-    sprints = jira.get_all_sprints_from_board_model(
-        board_id=board_id, state=state, start=start_at, limit=limit
+    sprints = await run_fetcher_call(
+        jira.get_all_sprints_from_board_model,
+        board_id=board_id,
+        state=state,
+        start=start_at,
+        limit=limit,
     )
     result = [sprint.to_simplified_dict() for sprint in sprints]
     return json.dumps(result, indent=2, ensure_ascii=False)
@@ -3964,9 +4319,9 @@ async def get_sprint_issues(
                 "Use '*all' for all fields, or specify individual "
                 "fields like 'summary,status,assignee,priority'"
             ),
-            default=",".join(DEFAULT_READ_JIRA_FIELDS),
+            default=",".join(sorted(DEFAULT_READ_JIRA_FIELDS)),
         ),
-    ] = ",".join(DEFAULT_READ_JIRA_FIELDS),
+    ] = ",".join(sorted(DEFAULT_READ_JIRA_FIELDS)),
     start_at: Annotated[
         int,
         Field(description="Starting index for pagination (0-based)", default=0, ge=0),
@@ -3993,8 +4348,12 @@ async def get_sprint_issues(
     if fields and fields != "*all":
         fields_list = [f.strip() for f in fields.split(",")]
 
-    search_result = jira.get_sprint_issues(
-        sprint_id=sprint_id, fields=fields_list, start=start_at, limit=limit
+    search_result = await run_fetcher_call(
+        jira.get_sprint_issues,
+        sprint_id=sprint_id,
+        fields=fields_list,
+        start=start_at,
+        limit=limit,
     )
     result = search_result.to_simplified_dict()
     return json.dumps(result, indent=2, ensure_ascii=False)
@@ -4023,7 +4382,7 @@ async def get_link_types(
         JSON string representing a list of issue link type objects.
     """
     jira = await get_jira_fetcher(ctx)
-    link_types = jira.get_issue_link_types()
+    link_types = await run_fetcher_call(jira.get_issue_link_types)
     formatted_link_types = [link_type.to_simplified_dict() for link_type in link_types]
     if name_filter:
         name_lower = name_filter.lower()
@@ -4075,8 +4434,13 @@ async def create_issue(
         str | None,
         Field(
             description=(
-                "Issue description in Markdown format. On Jira Cloud, use "
-                "'{expand:Title}...{expand}' for a collapsible section."
+                _body_format(
+                    "Issue description in Markdown format.", "Issue description"
+                )
+                + " On Jira Cloud, use "
+                "'{expand:Title}...{expand}' for a collapsible section and "
+                "'{status:color=green|title=Done}' for an inline status "
+                "lozenge."
             ),
             default=None,
         ),
@@ -4112,7 +4476,7 @@ async def create_issue(
         summary: Summary/title of the issue.
         issue_type: Issue type (e.g., 'Task', 'Bug', 'Story', 'Epic', 'Subtask').
         assignee: Assignee's user identifier (string): Email, display name, or account ID (e.g., 'user@example.com', 'John Doe', 'accountid:...').
-        description: Issue description in Markdown format.
+        description: Issue description, in the markup format the parameter schema states.
         components: Comma-separated list of component names.
         additional_fields: JSON string of additional fields.
 
@@ -4130,16 +4494,20 @@ async def create_issue(
             comp.strip() for comp in components.split(",") if comp.strip()
         ]
 
-    extra_fields = _parse_additional_fields(additional_fields)
+    extra_fields = dict(_parse_additional_fields(additional_fields))
+    params: dict[str, Any] = {
+        "project_key": project_key,
+        "summary": summary,
+        "issue_type": issue_type,
+        "description": description,
+        "assignee": assignee,
+    }
+    merged_components = _merge_named_create_fields(
+        params, components_list, extra_fields
+    )
 
-    issue = jira.create_issue(
-        project_key=project_key,
-        summary=summary,
-        issue_type=issue_type,
-        description=description,
-        assignee=assignee,
-        components=components_list,
-        **extra_fields,
+    issue = await run_fetcher_call(
+        jira.create_issue, **params, components=merged_components, **extra_fields
     )
     result = issue.to_simplified_dict()
     return json.dumps(
@@ -4164,7 +4532,13 @@ async def batch_create_issues(
                 "- project_key (required): The project key (e.g., 'PROJ')\n"
                 "- summary (required): Issue summary/title\n"
                 "- issue_type (required): Type of issue (e.g., 'Task', 'Bug')\n"
-                "- description (optional): Issue description in Markdown format\n"
+                "- description (optional): "
+                + _body_format(
+                    "Issue description in Markdown format",
+                    "Issue description",
+                    brief=True,
+                )
+                + "\n"
                 "- assignee (optional): Assignee username or email\n"
                 "- components (optional): Array of component names\n"
                 "Example: [\n"
@@ -4207,7 +4581,9 @@ async def batch_create_issues(
         raise ValueError(f"Invalid input for issues: {e}") from e
 
     # Create issues in batch
-    created_issues = jira.batch_create_issues(issues_list, validate_only=validate_only)
+    created_issues = await run_fetcher_call(
+        jira.batch_create_issues, issues_list, validate_only=validate_only
+    )
 
     message = (
         "Issues validated successfully"
@@ -4222,7 +4598,7 @@ async def batch_create_issues(
 
 
 @jira_mcp.tool(
-    tags={"jira", "read", "toolset:jira_issues"},
+    tags={"jira", "read", "cloud_only", "toolset:jira_issues"},
     annotations={"title": "Batch Get Changelogs", "readOnlyHint": True},
 )
 async def batch_get_changelogs(
@@ -4282,8 +4658,8 @@ async def batch_get_changelogs(
         fields_list = [f.strip() for f in fields.split(",") if f.strip()]
 
     # Call the underlying method
-    issues_with_changelogs = jira.batch_get_changelogs(
-        issue_ids_or_keys=keys_list, fields=fields_list
+    issues_with_changelogs = await run_fetcher_call(
+        jira.batch_get_changelogs, issue_ids_or_keys=keys_list, fields=fields_list
     )
 
     # Format the response
@@ -4297,6 +4673,16 @@ async def batch_get_changelogs(
                     changelog.to_simplified_dict()
                     for changelog in issue.changelogs[:limit_val]
                 ],
+            }
+        )
+    if is_truncated(issues_with_changelogs):
+        results.append(
+            {
+                "truncated": True,
+                "message": (
+                    "Stopped at the changelog read limit; some changelogs may "
+                    "be missing. Request fewer issues per call to see them all."
+                ),
             }
         )
     return json.dumps(results, indent=2, ensure_ascii=False)
@@ -4321,9 +4707,19 @@ async def update_issue(
         Field(
             description=(
                 "JSON string of fields to update. For 'assignee', provide a string identifier (email, name, or accountId). "
-                "For 'description', provide text in Markdown format; on Jira Cloud, "
-                "use '{expand:Title}...{expand}' for a collapsible section. "
-                'Example: \'{"assignee": "user@example.com", "summary": "New Summary", "description": "## Updated\\nMarkdown text"}\''
+                + _body_format(
+                    "For 'description', provide text in Markdown format; on Jira Cloud, ",
+                    "For 'description': provide text",
+                )
+                + ("" if not _MARKUP_TRANSLATION_DISABLED else " On Jira Cloud, ")
+                + "use '{expand:Title}...{expand}' for a collapsible section "
+                "and '{status:color=green|title=Done}' for an inline status "
+                "lozenge. "
+                "On Jira Cloud only, for 'parent', provide an issue key or "
+                '{"key": "PROJ-123"} to set the parent, or null to clear it. '
+                "On Server/DC, clear an Epic Link by updating its custom field "
+                'directly, such as {"customfield_10014": null}. '
+                + _UPDATE_FIELDS_EXAMPLE
             ),
             default=None,
         ),
@@ -4334,7 +4730,11 @@ async def update_issue(
             description=(
                 "(Optional) JSON string of additional fields to update. "
                 "Use this for custom fields or more complex updates. "
-                'Link to epic: {"epicKey": "EPIC-123"} or {"epic_link": "EPIC-123"}.'
+                'Link to epic: {"epicKey": "EPIC-123"} or {"epic_link": "EPIC-123"}. '
+                'On Jira Cloud, set a parent with {"parent": "PROJ-123"} and '
+                'clear it with {"parent": null}. On Server/DC, clear an Epic Link '
+                "by updating its custom field directly, such as "
+                '{"customfield_10014": null}.'
             ),
             default=None,
         ),
@@ -4354,7 +4754,24 @@ async def update_issue(
         Field(
             description=(
                 "(Optional) JSON string array or comma-separated list of file paths to attach to the issue. "
-                "Example: '/path/to/file1.txt,/path/to/file2.txt' or ['/path/to/file1.txt','/path/to/file2.txt']"
+                "Example: '/path/to/file1.txt,/path/to/file2.txt' or ['/path/to/file1.txt','/path/to/file2.txt']. "
+                "Requires the server to be able to read the paths; for remote or "
+                "containerized servers use 'attachments_base64' instead."
+            ),
+            default=None,
+        ),
+    ] = None,
+    attachments_base64: Annotated[
+        str | None,
+        Field(
+            description=(
+                "(Optional) JSON string array of files to attach as base64-encoded "
+                "content, without the server reading from disk. Use this when the "
+                "server cannot access host file paths (e.g. a remote or "
+                "containerized MCP server). Each entry needs 'filename' and "
+                "'content_base64'. Example: "
+                '\'[{"filename": "hello.txt", "content_base64": "SGVsbG8="}]\'. '
+                "Can be combined with 'attachments'."
             ),
             default=None,
         ),
@@ -4372,7 +4789,11 @@ async def update_issue(
     comment: Annotated[
         str | None,
         Field(
-            description="(Optional) Comment text in Markdown format.",
+            description=_body_format(
+                "(Optional) Comment text in Markdown format.",
+                "(Optional) Comment text",
+                brief=True,
+            ),
             default=None,
         ),
     ] = None,
@@ -4426,12 +4847,18 @@ async def update_issue(
         ctx: The FastMCP context.
         issue_key: Jira issue key.
         fields: Optional JSON string of fields to update. Text fields like
-            'description' should use Markdown format.
-        additional_fields: Optional JSON string of additional fields.
+            'description' use the markup format the parameter schema states. On
+            Jira Cloud only, use ``{"parent": null}`` to clear an issue's parent.
+            On Server/DC, update the Epic Link custom field directly, such as
+            ``{"customfield_10014": null}``.
+        additional_fields: Optional JSON string of additional fields. The same
+            Cloud-only parent clearing and Server/DC Epic Link guidance applies.
         components: Comma-separated list of component names.
         attachments: Optional JSON array string or comma-separated list of file paths.
+        attachments_base64: Optional JSON array string of {'filename',
+            'content_base64'} objects uploaded without server filesystem access.
         transition: Optional transition name or ID.
-        comment: Optional issue comment in Markdown format.
+        comment: Optional issue comment, in the markup format the parameter schema states.
         comment_visibility: Optional JSON string restricting comment visibility.
         worklog: Optional time spent to log.
         worklog_started: Optional ISO datetime when the worklog started.
@@ -4444,7 +4871,7 @@ async def update_issue(
         ValueError: If in read-only mode or Jira client unavailable, or invalid input.
     """
     jira = await get_jira_fetcher(ctx)
-    update_fields = _parse_additional_fields(fields)
+    update_fields = _parse_additional_fields(fields, param_name="fields")
 
     return_fields_list: str | list[str] | None = return_fields
     if return_fields and return_fields != "*all":
@@ -4479,18 +4906,31 @@ async def update_issue(
                 "attachments must be a JSON array string or comma-separated string."
             )
 
+    inline_attachments = _parse_base64_attachments(attachments_base64)
+
     # Combine fields and additional_fields
     all_updates = {**update_fields, **extra_fields}
     if components_list:
         all_updates["components"] = components_list
     if attachment_paths:
         all_updates["attachments"] = attachment_paths
+    if inline_attachments:
+        all_updates["attachments_base64"] = inline_attachments
 
     # Jira handles status changes through transitions. Avoid sending both a
     # status field and a requested transition, which would result in two
     # competing status changes.
     if transition:
         all_updates.pop("status", None)
+
+    # These names are update_issue's own parameters; refuse them up front.
+    reserved_update_keys = _RESERVED_ISSUE_UPDATE_KEYS & all_updates.keys()
+    if reserved_update_keys:
+        raise ValueError(
+            "fields/additional_fields cannot set "
+            f"{sorted(reserved_update_keys)}: reserved for this tool's own "
+            "parameters, not Jira field names."
+        )
 
     visibility = _parse_visibility(comment_visibility) if comment else None
     operations_performed: list[str] = []
@@ -4500,15 +4940,29 @@ async def update_issue(
 
     if all_updates:
         try:
-            issue = jira.update_issue(
-                issue_key=issue_key, return_fields=return_fields_list, **all_updates
+            issue = await run_fetcher_call(
+                jira.update_issue,
+                issue_key=issue_key,
+                return_fields=return_fields_list,
+                **all_updates,
             )
-            operations_performed.append("fields_updated")
+            if any(
+                key not in ("attachments", "attachments_base64") for key in all_updates
+            ):
+                operations_performed.append("fields_updated")
             if (
                 hasattr(issue, "custom_fields")
                 and "attachment_results" in issue.custom_fields
             ):
                 attachment_results = issue.custom_fields["attachment_results"]
+                if attachment_results.get("uploaded"):
+                    operations_performed.append("attachments_uploaded")
+                for failure in attachment_results.get("failed", []):
+                    operations_failed.append(
+                        "attachment: "
+                        f"{failure.get('filename', 'unknown')}: "
+                        f"{failure.get('error', 'upload failed')}"
+                    )
         except Exception as e:  # noqa: BLE001 - preserve later operations
             logger.error(
                 f"Error updating fields for issue {issue_key}: {str(e)}",
@@ -4518,9 +4972,12 @@ async def update_issue(
 
     if transition:
         try:
-            available_transitions = jira.get_available_transitions(issue_key)
+            available_transitions = await run_fetcher_call(
+                jira.get_available_transitions, issue_key
+            )
             transition_id = resolve_transition(available_transitions, transition)
-            issue = jira.transition_issue(
+            issue = await run_fetcher_call(
+                jira.transition_issue,
                 issue_key=issue_key,
                 transition_id=transition_id,
                 comment=None,
@@ -4535,7 +4992,7 @@ async def update_issue(
 
     if comment:
         try:
-            jira.add_comment(issue_key, comment, visibility)
+            await run_fetcher_call(jira.add_comment, issue_key, comment, visibility)
             operations_performed.append("comment_added")
         except Exception as e:  # noqa: BLE001 - preserve later operations
             logger.error(
@@ -4546,7 +5003,8 @@ async def update_issue(
 
     if worklog:
         try:
-            jira.add_worklog(
+            await run_fetcher_call(
+                jira.add_worklog,
                 issue_key=issue_key,
                 time_spent=worklog,
                 started=worklog_started,
@@ -4560,7 +5018,9 @@ async def update_issue(
             operations_failed.append(f"worklog: {e}")
 
     try:
-        issue = jira.get_issue(issue_key, fields=return_fields_list)
+        issue = await run_fetcher_call(
+            jira.get_issue, issue_key, fields=return_fields_list
+        )
     except Exception as e:  # noqa: BLE001 - preserve the latest issue result
         logger.error(f"Error re-fetching issue {issue_key}: {str(e)}", exc_info=True)
         operations_failed.append(f"refetch: {e}")
@@ -4652,7 +5112,9 @@ async def assign_issue(
             if not isinstance(parsed_assignee, dict):
                 raise ValueError("assignee JSON must be an object.")
 
-        issue = jira.assign_issue(issue_key=issue_key, assignee=parsed_assignee)
+        issue = await run_fetcher_call(
+            jira.assign_issue, issue_key=issue_key, assignee=parsed_assignee
+        )
         result = issue.to_simplified_dict()
         return json.dumps(
             {"message": f"Issue {issue_key} assigned successfully", "issue": result},
@@ -4692,14 +5154,14 @@ async def delete_issue(
         ValueError: If in read-only mode or Jira client unavailable.
     """
     jira = await get_jira_fetcher(ctx)
-    deleted = jira.delete_issue(issue_key)
+    deleted = await run_fetcher_call(jira.delete_issue, issue_key)
     result = {"message": f"Issue {issue_key} has been deleted successfully."}
     # The underlying method raises on failure, so if we reach here, it's success.
     return json.dumps(result, indent=2, ensure_ascii=False)
 
 
 @jira_mcp.tool(
-    tags={"jira", "write", "toolset:jira_issues"},
+    tags={"jira", "write", "cloud_only", "toolset:jira_issues"},
     annotations={"title": "Move Issue to Project", "destructiveHint": True},
 )
 @check_write_access
@@ -4748,7 +5210,7 @@ async def move_issue(
     jira = await get_jira_fetcher(ctx)
 
     try:
-        result = await asyncio.to_thread(jira.move_issue, issue_key, target_project_key)
+        result = await run_fetcher_call(jira.move_issue, issue_key, target_project_key)
         return json.dumps(
             {
                 "message": (
@@ -4787,7 +5249,9 @@ async def add_comment(
     body: Annotated[
         str,
         Field(
-            description="Comment text in Markdown format",
+            description=_body_format(
+                "Comment text in Markdown format", "Comment text", brief=True
+            ),
             validation_alias=AliasChoices("body", "comment"),
         ),
     ],
@@ -4805,7 +5269,7 @@ async def add_comment(
         bool | None,
         Field(
             description=(
-                "(Optional) For JSM/Service Desk issues only. "
+                "(Optional) For JSM customer requests. "
                 "Set to true for customer-visible comment, "
                 "false for internal agent-only comment. Posted "
                 "via the ServiceDesk API as a raw string; Jira "
@@ -4813,10 +5277,18 @@ async def add_comment(
                 "(markdown observed to render on Cloud, without "
                 "the client-side markdown-to-ADF guarantees of "
                 "the regular comment path). Cannot be combined "
-                "with visibility. If the issue's project is "
-                "listed in JIRA_INTERNAL_ONLY_PROJECTS, only "
-                "public=false is accepted — public=true or "
-                "omitting this field is rejected."
+                "with visibility on a request. On an issue that "
+                "is not a JSM customer request (e.g. a plain "
+                "Jira Task) an ordinary comment is posted; "
+                "false also marks it internal (comment property "
+                "sd.public.comment), so it stays internal if the "
+                "issue later becomes a request, unless visibility "
+                "is also set, which then applies instead. If the issue's "
+                "project is listed in JIRA_INTERNAL_ONLY_PROJECTS, "
+                "only public=false is accepted on a request — "
+                "public=true or omitting this field is rejected; "
+                "on a non-request there, public=true is rejected "
+                "too and omitting it marks the comment internal."
             )
         ),
     ] = None,
@@ -4826,10 +5298,14 @@ async def add_comment(
     Args:
         ctx: The FastMCP context.
         issue_key: Jira issue key.
-        body: Comment text in Markdown.
+        body: Comment text, in the markup format the parameter schema states.
         visibility: (Optional) Comment visibility as JSON string.
-        public: (Optional) For JSM issues. True = customer-visible,
-            False = internal/agent-only. Uses ServiceDesk API.
+        public: (Optional) For JSM requests. True = customer-visible,
+            False = internal/agent-only. Uses ServiceDesk API; on an
+            issue that is not a JSM customer request the ordinary
+            comment path is used, with an internal-note property for
+            False (and for an omitted value in an internal-only project,
+            where True is refused).
 
     Returns:
         JSON string representing the added comment object.
@@ -4841,18 +5317,26 @@ async def add_comment(
     """
     jira = await get_jira_fetcher(ctx)
     visibility_dict = _parse_visibility(visibility)
-    # A bare false is ambiguous here in a way it is not in the client API: some
-    # MCP clients auto-fill an omitted optional boolean as false. Honor it only
-    # for a project the operator declared internal-only, where it can only mean
-    # "internal" — that is the case the guard exists for, and dropping it there
-    # is what blocked internal comments entirely. Anywhere else, keep treating it
-    # as omitted, so those clients don't start routing ordinary Jira comments
-    # through the ServiceDesk API (which answers 403 for non-JSM issues) or
-    # tripping the public/visibility conflict on a restricted comment.
+    # Preserve the tri-state ``public`` value at the MCP boundary (#1726).
+    #
+    # Rewriting every bare ``public=False`` to ``None`` for projects outside
+    # ``JIRA_INTERNAL_ONLY_PROJECTS`` made an explicit internal JSM comment
+    # land as customer-visible. Keep ``False`` so ServiceDesk routing can
+    # honor it.
+    #
+    # One compatibility carve-out remains: some MCP clients auto-fill omitted
+    # optional booleans as false. When the caller also supplied a real
+    # ``visibility`` restriction, that false is treated as an auto-fill and
+    # dropped, because the two are mutually exclusive on the ServiceDesk path
+    # and restricted ordinary comments must keep working. On a non-request
+    # that also drops the internal-note property. An empty ``{}`` restricts
+    # nothing, so it keeps the false.
     public_value = public
-    if public is False and not jira._is_internal_only_project(issue_key):
+    if public is False and visibility_dict:
         public_value = None
-    result = jira.add_comment(issue_key, body, visibility_dict, public=public_value)
+    result = await run_fetcher_call(
+        jira.add_comment, issue_key, body, visibility_dict, public=public_value
+    )
     return json.dumps(result, indent=2, ensure_ascii=False)
 
 
@@ -4870,8 +5354,20 @@ async def edit_comment(
             pattern=ISSUE_KEY_PATTERN,
         ),
     ],
-    comment_id: Annotated[str, Field(description="The ID of the comment to edit")],
-    body: Annotated[str, Field(description="Updated comment text in Markdown format")],
+    comment_id: Annotated[
+        str,
+        Field(description="The ID of the comment to edit", pattern=NUMERIC_ID_PATTERN),
+    ],
+    body: Annotated[
+        str,
+        Field(
+            description=_body_format(
+                "Updated comment text in Markdown format",
+                "Updated comment text",
+                brief=True,
+            )
+        ),
+    ],
     visibility: Annotated[
         str | None,
         Field(
@@ -4885,7 +5381,7 @@ async def edit_comment(
         ctx: The FastMCP context.
         issue_key: Jira issue key.
         comment_id: The ID of the comment to edit.
-        body: Updated comment text in Markdown.
+        body: Updated comment text, in the markup format the parameter schema states.
         visibility: (Optional) Comment visibility as JSON string.
 
     Returns:
@@ -4899,7 +5395,9 @@ async def edit_comment(
     """
     jira = await get_jira_fetcher(ctx)
     visibility_dict = _parse_visibility(visibility)
-    result = jira.edit_comment(issue_key, comment_id, body, visibility_dict)
+    result = await run_fetcher_call(
+        jira.edit_comment, issue_key, comment_id, body, visibility_dict
+    )
     return json.dumps(result, indent=2, ensure_ascii=False)
 
 
@@ -4928,7 +5426,13 @@ async def add_worklog(
     ],
     comment: Annotated[
         str | None,
-        Field(description="(Optional) Comment for the worklog in Markdown format"),
+        Field(
+            description=_body_format(
+                "(Optional) Comment for the worklog in Markdown format",
+                "(Optional) Worklog comment",
+                brief=True,
+            )
+        ),
     ] = None,
     started: Annotated[
         str | None,
@@ -4953,7 +5457,7 @@ async def add_worklog(
         ctx: The FastMCP context.
         issue_key: Jira issue key.
         time_spent: Time spent in Jira format.
-        comment: Optional comment in Markdown.
+        comment: Optional comment, in the markup format the parameter schema states.
         started: Optional start time in ISO format.
         original_estimate: Optional new original estimate.
         remaining_estimate: Optional new remaining estimate.
@@ -4967,7 +5471,8 @@ async def add_worklog(
     """
     jira = await get_jira_fetcher(ctx)
     # add_worklog returns dict
-    worklog_result = jira.add_worklog(
+    worklog_result = await run_fetcher_call(
+        jira.add_worklog,
         issue_key=issue_key,
         time_spent=time_spent,
         comment=comment,
@@ -5015,7 +5520,7 @@ async def link_to_epic(
         ValueError: If in read-only mode or Jira client unavailable.
     """
     jira = await get_jira_fetcher(ctx)
-    issue = jira.link_issue_to_epic(issue_key, epic_key)
+    issue = await run_fetcher_call(jira.link_issue_to_epic, issue_key, epic_key)
     result = {
         "message": f"Issue {issue_key} has been linked to epic {epic_key}.",
         "issue": issue.to_simplified_dict(),
@@ -5115,7 +5620,7 @@ async def create_issue_link(
                 logger.warning("Invalid comment_visibility dictionary structure.")
         link_data["comment"] = comment_obj
 
-    result = jira.create_issue_link(link_data)
+    result = await run_fetcher_call(jira.create_issue_link, link_data)
     return json.dumps(result, indent=2, ensure_ascii=False)
 
 
@@ -5203,7 +5708,7 @@ async def create_remote_issue_link(
     if relationship:
         link_data["relationship"] = relationship
 
-    result = jira.create_remote_issue_link(issue_key, link_data)
+    result = await run_fetcher_call(jira.create_remote_issue_link, issue_key, link_data)
     return json.dumps(result, indent=2, ensure_ascii=False)
 
 
@@ -5214,7 +5719,9 @@ async def create_remote_issue_link(
 @check_write_access
 async def remove_issue_link(
     ctx: Context,
-    link_id: Annotated[str, Field(description="The ID of the link to remove")],
+    link_id: Annotated[
+        str, Field(description="The ID of the link to remove", pattern=r"^\d+$")
+    ],
 ) -> str:
     """Remove a link between two Jira issues.
 
@@ -5232,7 +5739,9 @@ async def remove_issue_link(
     if not link_id:
         raise ValueError("link_id is required")
 
-    result = jira.remove_issue_link(link_id)  # Returns dict on success
+    result = await run_fetcher_call(
+        jira.remove_issue_link, link_id
+    )  # Returns dict on success
     return json.dumps(result, indent=2, ensure_ascii=False)
 
 
@@ -5254,8 +5763,10 @@ async def transition_issue(
         str,
         Field(
             description=(
-                "ID of the transition to perform. Use the jira_get_transitions tool first "
-                "to get the available transition IDs for the issue. Example values: '11', '21', '31'"
+                "ID or name of the transition to perform (case-insensitive name match, "
+                "e.g. 'In Progress', 'Done'). Use the jira_get_transitions tool first to "
+                "see the available transitions for the issue. Example values: '11', '21', "
+                "'31', 'In Progress'"
             )
         ),
     ],
@@ -5274,12 +5785,32 @@ async def transition_issue(
         str | None,
         Field(
             description=(
-                "(Optional) Comment to add during the transition in Markdown format. "
-                "This will be visible in the issue history. Rejected for projects "
+                _body_format(
+                    "(Optional) Comment to add during the transition in Markdown format.",
+                    "(Optional) Transition comment",
+                    brief=True,
+                )
+                + " This will be visible in the issue history. "
+                "Rejected for projects "
                 "listed in JIRA_INTERNAL_ONLY_PROJECTS (a transition comment may be "
                 "customer-visible on JSM and cannot be forced internal): transition "
                 "without a comment, then post an internal note with "
-                "jira_add_comment(public=false)."
+                "jira_add_comment(public=false). On Jira Cloud, the workflow "
+                "transition's screen must include a Comment field; if Jira omits "
+                "the comment, add it separately with jira_add_comment."
+            ),
+        ),
+    ] = None,
+    update_data: Annotated[
+        str | None,
+        Field(
+            description=(
+                "(Optional) JSON string of Jira update operations to include "
+                "in the transition. Use this for worklogs and other "
+                "transition-time operations. On Jira Cloud, text in "
+                "comment bodies and worklog comments is treated as "
+                "Markdown and converted to ADF. Example: "
+                '\'{"worklog": [{"add": {"timeSpent": "1h"}}]}\''
             ),
         ),
     ] = None,
@@ -5289,9 +5820,11 @@ async def transition_issue(
     Args:
         ctx: The FastMCP context.
         issue_key: Jira issue key.
-        transition_id: ID of the transition.
+        transition_id: ID or name of the transition.
         fields: Optional JSON string of fields to update during transition.
-        comment: Optional comment for the transition in Markdown format.
+        comment: Optional transition comment, in the markup format the parameter schema states.
+        update_data: Optional JSON string of Jira update operations
+            (e.g., worklog) for the transition.
 
     Returns:
         JSON string representing the updated issue object.
@@ -5306,13 +5839,26 @@ async def transition_issue(
         raise ValueError("issue_key and transition_id are required.")
 
     # Parse fields from JSON string
-    update_fields = _parse_additional_fields(fields)
+    update_fields = _parse_additional_fields(fields, param_name="fields")
+    # Parse update_data from JSON string
+    update_ops = (
+        _parse_additional_fields(update_data, param_name="update_data")
+        if update_data
+        else None
+    )
 
-    issue = jira.transition_issue(
+    available_transitions = await run_fetcher_call(
+        jira.get_available_transitions, issue_key
+    )
+    resolved_transition_id = resolve_transition(available_transitions, transition_id)
+
+    issue = await run_fetcher_call(
+        jira.transition_issue,
         issue_key=issue_key,
-        transition_id=transition_id,
+        transition_id=resolved_transition_id,
         fields=update_fields,
         comment=comment,
+        update_data=update_ops,
     )
 
     result = {
@@ -5358,7 +5904,8 @@ async def create_sprint(
         ValueError: If in read-only mode or Jira client unavailable.
     """
     jira = await get_jira_fetcher(ctx)
-    sprint = jira.create_sprint(
+    sprint = await run_fetcher_call(
+        jira.create_sprint,
         board_id=board_id,
         sprint_name=name,
         start_date=start_date,
@@ -5411,7 +5958,8 @@ async def update_sprint(
         ValueError: If in read-only mode or Jira client unavailable.
     """
     jira = await get_jira_fetcher(ctx)
-    sprint = jira.update_sprint(
+    sprint = await run_fetcher_call(
+        jira.update_sprint,
         sprint_id=sprint_id,
         sprint_name=name,
         state=state,
@@ -5457,7 +6005,7 @@ async def add_issues_to_sprint(
     """
     jira = await get_jira_fetcher(ctx)
     keys_list = [k.strip() for k in issue_keys.split(",") if k.strip()]
-    jira.add_issues_to_sprint(sprint_id, keys_list)
+    await run_fetcher_call(jira.add_issues_to_sprint, sprint_id, keys_list)
     result = {
         "message": f"Successfully added {len(keys_list)} issue(s) to sprint",
         "sprint_id": sprint_id,
@@ -5492,7 +6040,7 @@ async def move_issues_to_backlog(
     """
     jira = await get_jira_fetcher(ctx)
     keys_list = [k.strip() for k in issue_keys.split(",") if k.strip()]
-    jira.move_issues_to_backlog(keys_list)
+    await run_fetcher_call(jira.move_issues_to_backlog, keys_list)
     result = {
         "message": f"Successfully moved {len(keys_list)} issue(s) to backlog",
         "issue_keys": keys_list,
@@ -5529,7 +6077,7 @@ async def get_project_issue_types(
     """
     jira = await get_jira_fetcher(ctx)
     issue_types = []
-    for issue_type in jira.get_project_issue_types(project_key):
+    for issue_type in await run_fetcher_call(jira.get_project_issue_types, project_key):
         issue_type_id = issue_type.get("id")
         compact_type = {
             "id": str(issue_type_id) if issue_type_id is not None else "",
@@ -5563,7 +6111,8 @@ async def get_create_fields(
             description=(
                 "The issue type ID (from get_project_issue_types). "
                 "Example: '10002' for Task."
-            )
+            ),
+            pattern=NUMERIC_ID_PATTERN,
         ),
     ],
 ) -> str:
@@ -5584,7 +6133,9 @@ async def get_create_fields(
     """
     jira = await get_jira_fetcher(ctx)
     fields = []
-    for field in jira.get_create_fields(project_key, issue_type_id):
+    for field in await run_fetcher_call(
+        jira.get_create_fields, project_key, issue_type_id
+    ):
         field_id = field.get("fieldId") or field.get("key")
         fields.append(
             {
@@ -5613,7 +6164,7 @@ async def get_project_versions(
 ) -> str:
     """Get all fix versions for a specific Jira project."""
     jira = await get_jira_fetcher(ctx)
-    versions = jira.get_project_versions(project_key)
+    versions = await run_fetcher_call(jira.get_project_versions, project_key)
     return json.dumps(versions, indent=2, ensure_ascii=False)
 
 
@@ -5633,7 +6184,7 @@ async def get_project_components(
 ) -> str:
     """Get all components for a specific Jira project."""
     jira = await get_jira_fetcher(ctx)
-    components = jira.get_project_components(project_key)
+    components = await run_fetcher_call(jira.get_project_components, project_key)
     return json.dumps(components, indent=2, ensure_ascii=False)
 
 
@@ -5667,7 +6218,9 @@ async def get_all_projects(
     """
     try:
         jira = await get_jira_fetcher(ctx)
-        projects = jira.get_all_projects(include_archived=include_archived)
+        projects = await run_fetcher_call(
+            jira.get_all_projects, include_archived=include_archived
+        )
     except (MCPAtlassianAuthenticationError, HTTPError, OSError, ValueError) as e:
         error_message = ""
         log_level = logging.ERROR
@@ -5760,7 +6313,8 @@ async def search_projects(
                 pid.strip() for pid in current_project_ids.split(",") if pid.strip()
             ]
 
-        projects = jira.search_projects(
+        projects = await run_fetcher_call(
+            jira.search_projects,
             query=query,
             max_results=max_results,
             current_project_ids=parsed_ids,
@@ -5818,7 +6372,7 @@ async def get_project_fields(
     """
     try:
         jira = await get_jira_fetcher(ctx)
-        fields = jira.get_project_fields(project_key)
+        fields = await run_fetcher_call(jira.get_project_fields, project_key)
     except (MCPAtlassianAuthenticationError, HTTPError, OSError, ValueError) as e:
         error_message = ""
         log_level = logging.ERROR
@@ -5872,7 +6426,9 @@ async def get_service_desk_for_project(
         NotImplementedError: If connected to Jira Cloud (Server/DC only).
     """
     jira = await get_jira_fetcher(ctx)
-    service_desk = jira.get_service_desk_for_project(project_key=project_key)
+    service_desk = await run_fetcher_call(
+        jira.get_service_desk_for_project, project_key=project_key
+    )
     result = {
         "project_key": project_key.upper(),
         "service_desk": service_desk.to_simplified_dict() if service_desk else None,
@@ -5917,7 +6473,8 @@ async def get_service_desk_queues(
         NotImplementedError: If connected to Jira Cloud (Server/DC only).
     """
     jira = await get_jira_fetcher(ctx)
-    result = jira.get_service_desk_queues(
+    result = await run_fetcher_call(
+        jira.get_service_desk_queues,
         service_desk_id=service_desk_id,
         start_at=start_at,
         limit=limit,
@@ -5938,7 +6495,7 @@ async def get_queue_issues(
     ],
     queue_id: Annotated[
         str,
-        Field(description="Queue ID (e.g., '47')"),
+        Field(description="Queue ID (e.g., '47')", pattern=NUMERIC_ID_PATTERN),
     ],
     start_at: Annotated[
         int,
@@ -5968,7 +6525,8 @@ async def get_queue_issues(
         NotImplementedError: If connected to Jira Cloud (Server/DC only).
     """
     jira = await get_jira_fetcher(ctx)
-    result = jira.get_queue_issues(
+    result = await run_fetcher_call(
+        jira.get_queue_issues,
         service_desk_id=service_desk_id,
         queue_id=queue_id,
         start_at=start_at,
@@ -6008,7 +6566,8 @@ async def get_request_types(
         JSON string with request types and pagination metadata.
     """
     jira = await get_jira_fetcher(ctx)
-    result = jira.get_request_types(
+    result = await run_fetcher_call(
+        jira.get_request_types,
         service_desk_id=service_desk_id,
         start_at=start_at,
         limit=limit,
@@ -6028,7 +6587,7 @@ async def get_request_type_fields(
     ],
     request_type_id: Annotated[
         str,
-        Field(description="Request type ID (e.g., '23')"),
+        Field(description="Request type ID (e.g., '23')", pattern=NUMERIC_ID_PATTERN),
     ],
 ) -> str:
     """Get field definitions for a Jira Service Management request type.
@@ -6042,7 +6601,8 @@ async def get_request_type_fields(
         JSON string with request type field definitions.
     """
     jira = await get_jira_fetcher(ctx)
-    result = jira.get_request_type_fields(
+    result = await run_fetcher_call(
+        jira.get_request_type_fields,
         service_desk_id=service_desk_id,
         request_type_id=request_type_id,
     )
@@ -6062,7 +6622,7 @@ async def create_customer_request(
     ],
     request_type_id: Annotated[
         str,
-        Field(description="Request type ID (e.g., '23')"),
+        Field(description="Request type ID (e.g., '23')", pattern=NUMERIC_ID_PATTERN),
     ],
     request_field_values: Annotated[
         str,
@@ -6136,7 +6696,8 @@ async def create_customer_request(
     parsed_request_participants = _parse_request_participants(request_participants)
     parsed_attachments = _parse_attachments(attachments)
 
-    result = jira.create_customer_request(
+    result = await run_fetcher_call(
+        jira.create_customer_request,
         service_desk_id=service_desk_id,
         request_type_id=request_type_id,
         request_field_values=parsed_field_values,
@@ -6188,7 +6749,8 @@ async def create_version(
     """
     jira = await get_jira_fetcher(ctx)
     try:
-        version = jira.create_project_version(
+        version = await run_fetcher_call(
+            jira.create_project_version,
             project_key=project_key,
             name=name,
             start_date=start_date,
@@ -6272,7 +6834,8 @@ async def batch_create_versions(
             )
             continue
         try:
-            version = jira.create_project_version(
+            version = await run_fetcher_call(
+                jira.create_project_version,
                 project_key=project_key,
                 name=v["name"],
                 start_date=v.get("startDate"),
@@ -6298,7 +6861,10 @@ async def update_version(
     ctx: Context,
     version_id: Annotated[
         str,
-        Field(description="Numeric ID of the version to update (e.g. '10001')"),
+        Field(
+            description="Numeric ID of the version to update (e.g. '10001')",
+            pattern=NUMERIC_ID_PATTERN,
+        ),
     ],
     name: Annotated[
         str | None, Field(description="New name for the version", default=None)
@@ -6345,7 +6911,8 @@ async def update_version(
     """
     jira = await get_jira_fetcher(ctx)
     try:
-        version = jira.update_project_version(
+        version = await run_fetcher_call(
+            jira.update_project_version,
             version_id=version_id,
             name=name,
             description=description,
@@ -6384,7 +6951,7 @@ async def get_issue_proforma_forms(
     """
     jira = await get_jira_fetcher(ctx)
     try:
-        forms = jira.get_issue_forms(issue_key)
+        forms = await run_fetcher_call(jira.get_issue_forms, issue_key)
         forms_data = [form.to_simplified_dict() for form in forms]
         response_data = {"success": True, "forms": forms_data, "count": len(forms)}
     except Exception as e:
@@ -6446,7 +7013,7 @@ async def get_proforma_form_details(
     """
     jira = await get_jira_fetcher(ctx)
     try:
-        form = jira.get_form_details(issue_key, form_id)
+        form = await run_fetcher_call(jira.get_form_details, issue_key, form_id)
         if form is None:
             response_data = {
                 "success": False,
@@ -6577,7 +7144,9 @@ async def update_proforma_form_answers(
                 )
             processed_answers.append(processed_answer)
 
-        result = jira.update_form_answers(issue_key, form_id, processed_answers)
+        result = await run_fetcher_call(
+            jira.update_form_answers, issue_key, form_id, processed_answers
+        )
         response_data = {
             "success": True,
             "message": f"Successfully updated form {form_id} for issue {issue_key}",
@@ -6658,7 +7227,8 @@ async def get_issue_dates(
     """
     jira = await get_jira_fetcher(ctx)
     try:
-        result = jira.get_issue_dates(
+        result = await run_fetcher_call(
+            jira.get_issue_dates,
             issue_key=issue_key,
             include_created=True,
             include_updated=True,
@@ -6742,7 +7312,8 @@ async def get_issue_sla(
         if metrics:
             metrics_list = [m.strip() for m in metrics.split(",") if m.strip()]
 
-        result = jira.get_issue_sla(
+        result = await run_fetcher_call(
+            jira.get_issue_sla,
             issue_key=issue_key,
             metrics=metrics_list,
             working_hours_only=working_hours_only,
@@ -6805,7 +7376,8 @@ async def get_issue_development_info(
     """
     jira = await get_jira_fetcher(ctx)
     try:
-        result = jira.get_issue_development_info(
+        result = await run_fetcher_call(
+            jira.get_issue_development_info,
             issue_key=issue_key,
             application_type=application_type,
             data_type=data_type,
@@ -6869,7 +7441,8 @@ async def get_issues_development_info(
     # Parse CSV string into list
     keys_list = [k.strip() for k in issue_keys.split(",") if k.strip()]
     try:
-        results = jira.get_issues_development_info(
+        results = await run_fetcher_call(
+            jira.get_issues_development_info,
             issue_keys=keys_list,
             application_type=application_type,
             data_type=data_type,
@@ -6923,9 +7496,8 @@ async def get_project_epic_hierarchy(
         JSON string with grouped epic hierarchy.
     """
     jira = await get_jira_fetcher(ctx)
-    result = jira.get_project_epic_hierarchy(
-        project_key=project_key,
-        max_epics=max_epics,
+    result = await run_fetcher_call(
+        jira.get_project_epic_hierarchy, project_key=project_key, max_epics=max_epics
     )
     return json.dumps(result, indent=2, ensure_ascii=False)
 
@@ -6971,7 +7543,8 @@ async def get_cross_project_dependencies(
         JSON string with cross-project dependency map.
     """
     jira = await get_jira_fetcher(ctx)
-    result = jira.get_cross_project_dependencies(
+    result = await run_fetcher_call(
+        jira.get_cross_project_dependencies,
         project_key=project_key,
         max_issues=max_issues,
     )
