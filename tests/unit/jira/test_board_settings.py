@@ -150,3 +150,37 @@ def test_board_settings_reject_data_center(board_mixin: BoardSettingsMixin) -> N
 
     with pytest.raises(ValueError, match="Jira Cloud"):
         board_mixin.get_board_configuration(100)
+
+
+@pytest.mark.security_regression
+@pytest.mark.parametrize("key", ["..", "."])
+def test_board_property_writes_reject_dot_segment_keys(
+    board_mixin: BoardSettingsMixin, key: str
+) -> None:
+    """A '..' key must not retarget the write at the board itself."""
+    with pytest.raises(ValueError, match="not allowed"):
+        board_mixin.delete_board_property(100, key)
+    with pytest.raises(ValueError, match="not allowed"):
+        board_mixin.set_board_property(100, key, {"a": 1})
+    board_mixin.jira.put.assert_not_called()
+    board_mixin.jira.delete.assert_not_called()
+
+
+@pytest.mark.security_regression
+def test_list_boards_hides_boards_outside_the_project_allowlist(
+    board_mixin: BoardSettingsMixin,
+) -> None:
+    """Boards located outside JIRA_PROJECTS_FILTER are not listed."""
+    board_mixin.config.projects_filter = "ALLOWED"
+    board_mixin.jira.get.return_value = {
+        "isLast": True,
+        "values": [
+            {"id": 1, "location": {"projectKey": "ALLOWED"}},
+            {"id": 2, "location": {"projectKey": "OTHER"}},
+        ],
+    }
+
+    result = board_mixin.list_board_settings()
+
+    assert [board["id"] for board in result["values"]] == [1]
+    assert result["isLast"] is True

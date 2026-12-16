@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import json
 from typing import Any
-from urllib.parse import parse_qs, quote, urlparse
+from urllib.parse import parse_qs, urlparse
 
 from mcp_atlassian.models.jira import JiraStatusDefinition, JiraStatusSearchPage
+from mcp_atlassian.utils.urls import path_segment
 
 from .client import JiraClient
 
@@ -78,7 +79,7 @@ class StatusAdministrationMixin(JiraClient):
         self._require_status_cloud()
         if not status_id_or_name.strip():
             raise ValueError("status_id_or_name is required")
-        response = self._get_api3(f"status/{quote(status_id_or_name, safe='')}")
+        response = self._get_api3(f"status/{path_segment(status_id_or_name)}")
         if not isinstance(response, dict):
             raise ValueError("Jira status response must be an object")
         return JiraStatusDefinition.from_api_response(response).to_simplified_dict()
@@ -203,7 +204,7 @@ class StatusAdministrationMixin(JiraClient):
 
         while True:
             response = self._get_api3(
-                f"statuses/{quote(normalized_status_id, safe='')}/{resource_name}",
+                f"statuses/{path_segment(normalized_status_id)}/{resource_name}",
                 params,
             )
             if not isinstance(response, dict):

@@ -21,8 +21,16 @@ def path_segment(value: object) -> str:
 
     Returns:
         The stripped, percent-encoded segment.
+
+    Raises:
+        ValueError: If the value is ``.`` or ``..``. Percent-encoding leaves
+            dots alone and HTTP clients collapse such a segment, so it would
+            address the parent endpoint instead of one resource.
     """
-    return quote(str(value).strip(), safe="")
+    segment = str(value).strip()
+    if segment in {".", ".."}:
+        raise ValueError(f"Path segment {segment!r} is not allowed")
+    return quote(segment, safe="")
 
 
 def make_ssrf_redirect_hook() -> Callable[..., Any]:

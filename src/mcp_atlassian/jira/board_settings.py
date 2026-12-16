@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 from typing import Any
-from urllib.parse import quote
+
+from mcp_atlassian.utils.urls import path_segment
 
 from .client import JiraClient
+from .scope import allowed_project_keys, board_in_scope
 
 
 class BoardSettingsMixin(JiraClient):
@@ -34,9 +36,24 @@ class BoardSettingsMixin(JiraClient):
             params["projectKeyOrId"] = project_key_or_id
         if board_type:
             params["type"] = board_type
-        return self._require_board_object(
+        result = self._require_board_object(
             self._get_agile("board", params), "board search response"
         )
+        allowed = allowed_project_keys(self.config)
+        if allowed is not None:
+            # Hide boards outside JIRA_PROJECTS_FILTER, as get_all_agile_boards does.
+            values = result.get("values")
+            if isinstance(values, list):
+                result = {
+                    **result,
+                    "values": [
+                        board
+                        for board in values
+                        if isinstance(board, dict)
+                        and board_in_scope(self.jira, board, allowed)
+                    ],
+                }
+        return result
 
     def get_board(self, board_id: int) -> dict[str, Any]:
         """Retrieve one board by ID."""
@@ -101,7 +118,7 @@ class BoardSettingsMixin(JiraClient):
         self._require_board_property_key(property_key)
         return self._require_board_object(
             self._get_agile(
-                f"board/{board_id}/properties/{quote(property_key, safe='')}"
+                f"board/{board_id}/properties/{path_segment(property_key)}"
             ),
             "board property response",
         )
@@ -155,7 +172,7 @@ class BoardSettingsMixin(JiraClient):
         if len(serialized_value) > 32768:
             raise ValueError("Board property values must not exceed 32768 bytes")
         return self._put_agile(
-            f"board/{board_id}/properties/{quote(property_key, safe='')}", value
+            f"board/{board_id}/properties/{path_segment(property_key)}", value
         )
 
     def delete_board_property(self, board_id: int, property_key: str) -> Any:
@@ -163,7 +180,7 @@ class BoardSettingsMixin(JiraClient):
         self._require_board_cloud()
         self._require_board_property_key(property_key)
         return self._delete_agile(
-            f"board/{board_id}/properties/{quote(property_key, safe='')}"
+            f"board/{board_id}/properties/{path_segment(property_key)}"
         )
 
     def _require_board_cloud(self) -> None:
