@@ -7129,3 +7129,25 @@ async def test_schema_flag_matches_config_flag(monkeypatch, value, expected):
     described = await _markup_descriptions(monkeypatch, value)
     for field, description in described.items():
         assert ("wiki markup" in description) is expected, field
+
+
+@pytest.mark.anyio
+@pytest.mark.security_regression
+async def test_preview_workflow_checks_the_project_named_in_the_payload(
+    jira_client, mock_jira_fetcher
+):
+    """projectId inside preview_payload is checked against the allowlist."""
+    from mcp_atlassian.exceptions import ScopeViolationError
+
+    mock_jira_fetcher.ensure_project_id_allowed.side_effect = ScopeViolationError(
+        "Jira project '99' is outside the configured allowlist"
+    )
+
+    with pytest.raises(ToolError, match="outside the configured"):
+        await jira_client.call_tool(
+            "jira_preview_workflow",
+            {"preview_payload": json.dumps({"projectId": "99"})},
+        )
+
+    mock_jira_fetcher.ensure_project_id_allowed.assert_called_once_with("99")
+    mock_jira_fetcher.preview_workflow.assert_not_called()

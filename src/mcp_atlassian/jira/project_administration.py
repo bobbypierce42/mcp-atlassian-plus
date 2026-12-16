@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from typing import Any
-from urllib.parse import quote
+
+from mcp_atlassian.utils.urls import path_segment
 
 from .client import JiraClient
 
@@ -49,7 +50,7 @@ class ProjectAdministrationMixin(JiraClient):
             self._put_api3(
                 "project/"
                 f"{self._identifier(project_id_or_key)}/features/"
-                f"{quote(feature_key, safe='')}",
+                f"{path_segment(feature_key)}",
                 {"state": normalized_state},
             ),
             "project feature update response",
@@ -72,7 +73,7 @@ class ProjectAdministrationMixin(JiraClient):
         return self._require_project_object(
             self._get_api3(
                 f"project/{self._identifier(project_id_or_key)}/properties/"
-                f"{quote(property_key, safe='')}"
+                f"{path_segment(property_key)}"
             ),
             "project property response",
         )
@@ -86,7 +87,7 @@ class ProjectAdministrationMixin(JiraClient):
         return self._put_api3(
             "project/"
             f"{self._identifier(project_id_or_key)}/properties/"
-            f"{quote(property_key, safe='')}",
+            f"{path_segment(property_key)}",
             value,
         )
 
@@ -97,7 +98,7 @@ class ProjectAdministrationMixin(JiraClient):
         return self._delete_api3(
             "project/"
             f"{self._identifier(project_id_or_key)}/properties/"
-            f"{quote(property_key, safe='')}"
+            f"{path_segment(property_key)}"
         )
 
     def _require_project_cloud(self) -> None:
@@ -112,7 +113,7 @@ class ProjectAdministrationMixin(JiraClient):
         """Quote a project identifier as one path segment."""
         if not value.strip():
             raise ValueError("project_id_or_key is required")
-        return quote(value, safe="")
+        return path_segment(value)
 
     @staticmethod
     def _require_project_object(response: Any, description: str) -> dict[str, Any]:

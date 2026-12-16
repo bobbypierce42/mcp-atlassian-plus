@@ -86,3 +86,20 @@ def test_project_property_write_is_not_a_generic_rest_escape_hatch(
         "https://test.atlassian.net/rest/api/3/project/PROJ/properties/admin.snapshot",
         data={"owner": "mcp"},
     )
+
+
+@pytest.mark.security_regression
+@pytest.mark.parametrize("key", ["..", "."])
+def test_property_writes_reject_dot_segment_keys(
+    project_mixin: ProjectAdministrationMixin, key: str
+) -> None:
+    """A '..' key must not retarget the write at the project itself."""
+    with pytest.raises(ValueError, match="not allowed"):
+        project_mixin.delete_project_property("PROJ", key)
+    with pytest.raises(ValueError, match="not allowed"):
+        project_mixin.set_project_property("PROJ", key, {"a": 1})
+    with pytest.raises(ValueError, match="not allowed"):
+        project_mixin.get_project_property("PROJ", key)
+    project_mixin.jira.get.assert_not_called()
+    project_mixin.jira.put.assert_not_called()
+    project_mixin.jira.delete.assert_not_called()

@@ -495,3 +495,20 @@ class TestSsrfBackslashBypassRegression:
             "URL with backslash authority confusion must be blocked — the parsed "
             "host disagrees with the real connection target"
         )
+
+
+@pytest.mark.security_regression
+@pytest.mark.parametrize("value", [".", "..", " .. "])
+def test_path_segment_rejects_dot_segments(value: str) -> None:
+    """A dot segment is collapsed by HTTP clients, so it must never be sent."""
+    from mcp_atlassian.utils.urls import path_segment
+
+    with pytest.raises(ValueError, match="not allowed"):
+        path_segment(value)
+
+
+def test_path_segment_still_encodes_ordinary_values() -> None:
+    from mcp_atlassian.utils.urls import path_segment
+
+    assert path_segment(" a/b?c#d ") == "a%2Fb%3Fc%23d"
+    assert path_segment("a..b") == "a..b"

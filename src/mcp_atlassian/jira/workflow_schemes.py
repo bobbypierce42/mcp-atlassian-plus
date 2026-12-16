@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import time
 from typing import Any, NoReturn
-from urllib.parse import quote, urlencode
+from urllib.parse import urlencode
 
 from mcp_atlassian.models.jira import JiraWorkflowScheme
+from mcp_atlassian.utils.urls import path_segment
 
 from .client import JiraClient
 
@@ -137,7 +138,7 @@ class WorkflowSchemeAdministrationMixin(JiraClient):
         self._require_workflow_scheme_cloud()
         if not task_id:
             raise ValueError("task_id is required")
-        response = self._get_api3(f"task/{quote(task_id, safe='')}")
+        response = self._get_api3(f"task/{path_segment(task_id)}")
         if not isinstance(response, dict):
             raise ValueError("Jira task response must be an object")
         return response
@@ -177,7 +178,7 @@ class WorkflowSchemeAdministrationMixin(JiraClient):
         self._require_workflow_scheme_cloud()
         if not scheme_id:
             raise ValueError("scheme_id is required")
-        encoded_scheme_id = quote(scheme_id, safe="")
+        encoded_scheme_id = path_segment(scheme_id)
         response = self._post_api3(
             f"workflowscheme/{encoded_scheme_id}/createdraft", {}
         )
@@ -190,7 +191,7 @@ class WorkflowSchemeAdministrationMixin(JiraClient):
         self._require_workflow_scheme_cloud()
         if not scheme_id:
             raise ValueError("scheme_id is required")
-        encoded_scheme_id = quote(scheme_id, safe="")
+        encoded_scheme_id = path_segment(scheme_id)
         response = self._get_api3(f"workflowscheme/{encoded_scheme_id}/draft")
         if not isinstance(response, dict):
             raise ValueError("Jira workflow scheme draft response must be an object")
@@ -204,7 +205,7 @@ class WorkflowSchemeAdministrationMixin(JiraClient):
         if not scheme_id:
             raise ValueError("scheme_id is required")
         validate_workflow_scheme_draft_payload(payload)
-        encoded_scheme_id = quote(scheme_id, safe="")
+        encoded_scheme_id = path_segment(scheme_id)
         response = self._put_api3(f"workflowscheme/{encoded_scheme_id}/draft", payload)
         if not isinstance(response, dict):
             raise ValueError("Jira workflow scheme draft response must be an object")
@@ -226,7 +227,7 @@ class WorkflowSchemeAdministrationMixin(JiraClient):
         if not isinstance(mapping_options.get("statusMappings"), list):
             raise ValueError("mapping_options.statusMappings must be a JSON array")
         params = {"validateOnly": True} if validate_only else None
-        encoded_scheme_id = quote(scheme_id, safe="")
+        encoded_scheme_id = path_segment(scheme_id)
         response = self._post_api3_with_metadata(
             f"workflowscheme/{encoded_scheme_id}/draft/publish",
             mapping_options,

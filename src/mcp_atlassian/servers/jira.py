@@ -2211,6 +2211,8 @@ async def preview_workflow(
     """Preview a project's workflows without applying a workflow change."""
     jira = await get_jira_fetcher(ctx)
     payload = _parse_admin_json_object(preview_payload, "preview_payload")
+    # The project is named inside the JSON, where the scope guard cannot see it.
+    await run_fetcher_call(jira.ensure_project_id_allowed, payload.get("projectId"))
     preview = await run_fetcher_call(jira.preview_workflow, payload)
     return json.dumps(preview, indent=2, ensure_ascii=False)
 
