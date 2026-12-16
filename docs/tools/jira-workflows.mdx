@@ -163,12 +163,14 @@ Export a complete normalized workflow/status snapshot with a stable hash.
 
 Save a normalized workflow snapshot locally without changing Jira.
 
+<Note>This is a **write** tool. Disabled when `READ_ONLY_MODE=true`.</Note>
+
 **Parameters:**
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `workflow_id` | `string` | Yes | Workflow entity ID. |
-| `path` | `string` | Yes | Local JSON path where the normalized snapshot is saved. |
+| `path` | `string` | Yes | JSON file path inside the server's file directory (MCP_ATLASSIAN_FILES_DIR) where the snapshot is saved. |
 
 ---
 
